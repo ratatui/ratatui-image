@@ -12,6 +12,8 @@ pub enum Errors {
     Io(#[from] std::io::Error),
     #[error("Image error: {0}")]
     Image(#[from] image::error::ImageError),
+    #[error("Kitty error: {0}")]
+    Kitty(&'static str),
 }
 
 #[cfg(not(windows))]
