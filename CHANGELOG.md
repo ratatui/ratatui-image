@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [12.0.0-rc.4](https://github.com/ratatui/ratatui-image/compare/v12.0.0-rc.3...v12.0.0-rc.4) - 2026-12-03
+
+### Other
+
+- Upgrade thiserror to 2.0
+- bump rust toolchain to 1.100.0, unify across nix, ci, and rust files
+- Alternate Kitty IDs opt-in, use XOR, add tests
+- Keep Kitty images visible during replacement uploads
+- Restore terminal if stdio query times out
+- Delete redundant homepage from Cargo.toml
+- Add serde derive for Picker, etc.
+
 ## [12.0.0-rc.3](https://github.com/ratatui/ratatui-image/compare/v12.0.0-rc.2...v12.0.0-rc.3) - 2026-10-17
 
 ### Other
