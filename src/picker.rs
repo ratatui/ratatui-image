@@ -680,7 +680,7 @@ fn poll_and_parse(
         #[cfg(windows)]
         let read_count = poll_stdin(timeout_ms, &mut charbuf)?;
         for ch in charbuf.iter().take(read_count) {
-            let mut more_caps = parser.push(char::from(*ch));
+            let mut more_caps = parser.push(*ch);
             match more_caps[..] {
                 [Response::Status] => return Ok(responses),
                 _ => responses.append(&mut more_caps),
@@ -1331,8 +1331,15 @@ mod tests {
         let responses = vec![
             Response::Kitty,
             Response::Sixel,
-            Response::CellSize(7, 14),
-            Response::ITerm2CellSize(7.0, 14.0, Some(1.0)),
+            Response::CellSize {
+                width: 7,
+                height: 14,
+            },
+            Response::Iterm2CellSize {
+                width: 7.0,
+                height: 14.0,
+                scale: Some(1.0),
+            },
             Response::XtVersion("Konsole 24.12.3".to_string()),
             Response::Status,
         ];
