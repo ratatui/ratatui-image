@@ -20,7 +20,7 @@ use rustix::{
 
 use crate::errors::Errors;
 use crate::protocol::UNIT_WIDTH;
-use crate::{Result, picker::cap_parser::Parser};
+use crate::{Result, picker::cap_parser::tmux_start_escape_end};
 use image::{DynamicImage, RgbaImage};
 use ratatui::layout::Size;
 use ratatui::style::Color;
@@ -404,7 +404,7 @@ fn transmit_shm(
     let shm_name = generate_shm_name();
     shm_write(&shm_name, bytes)?;
 
-    let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
+    let (start, escape, end) = tmux_start_escape_end(is_tmux);
 
     let payload_len = shm_name.len().div_ceil(3) * 4; // base64 upper bound
     let mut data =
@@ -461,7 +461,7 @@ fn transmit_base64(
     };
     let compression = if compress { "o=z," } else { "" };
 
-    let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
+    let (start, escape, end) = tmux_start_escape_end(is_tmux);
 
     // Max chunk size is 4096 bytes of base64 encoded data
     const CHARS_PER_CHUNK: usize = 4096;

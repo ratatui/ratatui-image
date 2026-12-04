@@ -36,6 +36,11 @@ pub enum Capability {
     Sixel,
     /// Reports supporting rectangular ops.
     RectangularOps,
+    /// Reports supporting the iTerm2 image protocol, in its reply to Device Attributes 1.
+    ///
+    /// Only Bobcat does this. Other terminals that support the protocol are recognized by
+    /// [`Capability::Iterm2CellSize`] instead.
+    Iterm2,
     /// Reports being able to inflate a zlib-compressed kitty transmission
     /// (`o=z`).
     ///
@@ -45,8 +50,11 @@ pub enum Capability {
     /// by default and you probably want it off. See that field's doc for
     /// when it's worth turning on.
     KittyCompression,
-    /// A kitty image has been transmitted as a POSIX shared-memory-object,
-    /// and the terminal has unlinked it, signaling reception.
+    /// Reports being able to read a kitty image transmitted as a POSIX shared memory object.
+    ///
+    /// Only probed for, and so only ever present, when
+    /// [`cap_parser::QueryStdioOptions::kitty_shared_memory_object`] is set. It is reported only
+    /// where the terminal answered the one-pixel probe object (`a=q`, `t=s`) with `OK`.
     KittySharedMemory,
     /// Font size in pixels.
     CellSize(u16, u16),
@@ -59,6 +67,12 @@ pub enum Capability {
     Tmux,
     /// Reports a background color.
     Background(u8, u8, u8),
+    /// The terminal's name and version, from XTVERSION, like
+    /// `WezTerm 20240203-110809-5046fc22`.
+    ///
+    /// The format is up to the terminal. Some protocol choices are made based on it, such as not
+    /// using kitty graphics in WezTerm and Konsole.
+    XtVersion(String),
 }
 
 const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
@@ -502,7 +516,11 @@ fn interpret_parser_responses(
                 }
                 Some(Capability::Sixel)
             }
-            Response::ITerm2CellSize(width, height, scale) => {
+            Response::Iterm2CellSize {
+                width,
+                height,
+                scale,
+            } => {
                 if proto != Some(ProtocolType::Kitty)
                     && !blacklist_protocols.contains(&ProtocolType::Iterm2)
                 {
@@ -512,7 +530,7 @@ fn interpret_parser_responses(
                 }
                 Some(Capability::Iterm2CellSize(width, height, scale))
             }
-            Response::ITerm2 => {
+            Response::Iterm2 => {
                 // Only bobcat replies with this under DA1, and it does not send ReportCellSize,
                 // like other terminals that do support iTerm2 images, so we must use this as signal
                 // for iTerm2 protocol support just for bobcat.
@@ -521,22 +539,22 @@ fn interpret_parser_responses(
                 {
                     proto = Some(ProtocolType::Iterm2);
                 }
-                None
+                Some(Capability::Iterm2)
             }
             Response::Tmux => Some(Capability::Tmux),
-            Response::XtVersion(_) => None,
+            Response::XtVersion(name) => Some(Capability::XtVersion(name)),
             Response::RectangularOps => Some(Capability::RectangularOps),
             Response::KittyCompression => Some(Capability::KittyCompression),
             Response::KittySharedMemory => Some(Capability::KittySharedMemory),
-            Response::CellSize(width, height) => {
+            Response::CellSize { width, height } => {
                 font_size = Some(FontSize { width, height });
                 Some(Capability::CellSize(width, height))
             }
-            Response::CursorPositionReport(x, y) => {
-                cursor_position_reports.push((x, y));
+            Response::CursorPositionReport { column, row } => {
+                cursor_position_reports.push((column, row));
                 None
             }
-            Response::Background(r, g, b) => Some(Capability::Background(r, g, b)),
+            Response::Background { r, g, b } => Some(Capability::Background(r, g, b)),
             Response::Status => None,
         } {
             capabilities.push(capability);
@@ -611,13 +629,15 @@ fn query_with_timeout(
     is_tmux: bool,
     options: &QueryStdioOptions,
 ) -> Result<(Option<ProtocolType>, Option<FontSize>, Vec<Capability>)> {
-    // Send several control sequences at once:
-    // `_Gi=...`: Kitty graphics support.
-    // `[c`: Capabilities including sixels.
+    // Send several control sequences at once, see `cap_parser::query`:
+    // `_Gi=...`: Kitty graphics support, and optionally its compression and shared memory.
+    // `[c`: Capabilities including sixels, and iTerm2 images for Bobcat.
     // `[>c`: Only to detect tmux, which answers it itself. See `from_query_stdio_with_options`.
     // `[>q`: XTVERSION, to avoid Kitty in WezTerm and Konsole. See `blacklisted_by_terminal`.
-    // `[16t`: Cell-size (perhaps we should also do `[14t`).
-    // `[1337n`: iTerm2 (some terminals implement the protocol but sadly not this custom CSI)
+    // `[16t`: Cell-size in pixels (perhaps we should also do `[14t`).
+    // `]1337;ReportCellSize`: iTerm2 support, and its cell size in points with scale.
+    // `]11;?`: Optionally, the background color.
+    // `[6n` with `]66`: Optionally, the text sizing protocol.
     // `[5n`: Device Status Report, implemented by all terminals, ensure that there is some
     // response and we don't hang reading forever.
     let timeout_ms = options.timeout_ms;
@@ -631,7 +651,7 @@ fn query_with_timeout(
             .unwrap_or_else(|| (rustix::stdio::stdin(), rustix::stdio::stdout()));
 
         let disable_raw_mode = enable_raw_mode(stdin)?;
-        let query = Parser::query(is_tmux, options);
+        let query = cap_parser::query(is_tmux, options);
         let responses = rustix::io::write(stdout, query.as_bytes())
             .map_err(Errors::from)
             .and_then(|_| poll_and_parse(stdin, timeout_ms));
@@ -643,7 +663,7 @@ fn query_with_timeout(
     {
         use std::io::Write as _;
         let disable_raw_mode = enable_raw_mode()?;
-        let query = Parser::query(is_tmux, options);
+        let query = cap_parser::query(is_tmux, options);
         let mut stdout = io::stdout();
         let responses = stdout
             .write_all(query.as_bytes())
@@ -816,7 +836,7 @@ mod tests {
 
     use super::{cap_parser::Response, interpret_parser_responses};
 
-    /// Exercises the probe end to end: `Parser::query` writes a real object and
+    /// Exercises the probe end to end: `cap_parser::query` writes a real object and
     /// names it in the escape, and `KittySmoProbeGuard` — which `Picker` uses to
     /// wrap the probe while waiting for replies — must clean it up on drop. The
     /// object has to actually exist while the guard is alive and actually be gone
@@ -829,8 +849,8 @@ mod tests {
         let name =
             QueryStdioOptions::probe_kitty_smo().expect("this platform writes shared memory");
 
-        // Parser::query is what actually writes the SHM object with that name.
-        let _ = super::cap_parser::Parser::query(
+        // cap_parser::query is what actually writes the SHM object with that name.
+        let _ = super::cap_parser::query(
             false,
             &QueryStdioOptions {
                 kitty_shared_memory_object: Some(name.clone()),
@@ -1108,9 +1128,9 @@ mod tests {
         let (_, _, caps) = interpret_parser_responses(
             vec![
                 // Example response from Kitty.
-                Response::CursorPositionReport(1, 1),
-                Response::CursorPositionReport(3, 1),
-                Response::CursorPositionReport(5, 1),
+                Response::CursorPositionReport { column: 1, row: 1 },
+                Response::CursorPositionReport { column: 3, row: 1 },
+                Response::CursorPositionReport { column: 5, row: 1 },
             ],
             &[],
         )
@@ -1124,9 +1144,9 @@ mod tests {
             vec![
                 // Example response from Foot, notably moves 2 columns only on `w=2` query, but not
                 // `s=2`.
-                Response::CursorPositionReport(1, 22),
-                Response::CursorPositionReport(3, 22),
-                Response::CursorPositionReport(4, 22),
+                Response::CursorPositionReport { column: 1, row: 22 },
+                Response::CursorPositionReport { column: 3, row: 22 },
+                Response::CursorPositionReport { column: 4, row: 22 },
             ],
             &[],
         )
@@ -1144,8 +1164,15 @@ mod tests {
     fn test_font_size_iterm2_retina_uses_device_pixels() {
         // `[16t` is in points, `ReportCellSize` has scale 2 and the same points.
         let size = font_size_of(vec![
-            Response::CellSize(8, 17),
-            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::CellSize {
+                width: 8,
+                height: 17,
+            },
+            Response::Iterm2CellSize {
+                width: 8.0,
+                height: 17.0,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (16, 34));
@@ -1155,8 +1182,15 @@ mod tests {
     fn test_font_size_iterm2_retina_fractional_points_floor() {
         // 8.25pt * 2 = 16.5 device pixels: floor, so that images never overflow the cells.
         let size = font_size_of(vec![
-            Response::CellSize(8, 18),
-            Response::ITerm2CellSize(8.25, 17.5, Some(2.0)),
+            Response::CellSize {
+                width: 8,
+                height: 18,
+            },
+            Response::Iterm2CellSize {
+                width: 8.25,
+                height: 17.5,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (16, 35));
@@ -1166,8 +1200,15 @@ mod tests {
     fn test_font_size_wezterm_keeps_csi_16t() {
         // WezTerm at 96 dpi: `[16t` is exact device pixels, `ReportCellSize` is lossy (one decimal).
         let size = font_size_of(vec![
-            Response::CellSize(10, 20),
-            Response::ITerm2CellSize(7.5, 15.0, Some(1.3)),
+            Response::CellSize {
+                width: 10,
+                height: 20,
+            },
+            Response::Iterm2CellSize {
+                width: 7.5,
+                height: 15.0,
+                scale: Some(1.3),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (10, 20));
@@ -1178,8 +1219,15 @@ mod tests {
         // Any terminal reporting scale 2 with `[16t` in device pixels, i.e. twice the reported
         // points: WezTerm on a 2x display, or xterm.js once its `[16t` is in device pixels.
         let size = font_size_of(vec![
-            Response::CellSize(16, 34),
-            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::CellSize {
+                width: 16,
+                height: 34,
+            },
+            Response::Iterm2CellSize {
+                width: 8.0,
+                height: 17.0,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (16, 34));
@@ -1188,8 +1236,15 @@ mod tests {
     #[test]
     fn test_font_size_without_scale_keeps_csi_16t() {
         let size = font_size_of(vec![
-            Response::CellSize(9, 18),
-            Response::ITerm2CellSize(9.0, 18.0, None),
+            Response::CellSize {
+                width: 9,
+                height: 18,
+            },
+            Response::Iterm2CellSize {
+                width: 9.0,
+                height: 18.0,
+                scale: None,
+            },
             Response::Status,
         ]);
         assert_eq!(size, (9, 18));
@@ -1204,8 +1259,8 @@ mod tests {
     fn test_protocol_iterm2_beats_sixel_in_either_order() {
         // Bobcat: `4` (sixel) and `1337` (iTerm2 images) in the same DA1 reply.
         for responses in [
-            vec![Response::Sixel, Response::ITerm2, Response::Status],
-            vec![Response::ITerm2, Response::Sixel, Response::Status],
+            vec![Response::Sixel, Response::Iterm2, Response::Status],
+            vec![Response::Iterm2, Response::Sixel, Response::Status],
         ] {
             assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
         }
@@ -1214,11 +1269,15 @@ mod tests {
     #[test]
     fn test_protocol_kitty_beats_iterm2_in_either_order() {
         for responses in [
-            vec![Response::Kitty, Response::ITerm2, Response::Status],
-            vec![Response::ITerm2, Response::Kitty, Response::Status],
+            vec![Response::Kitty, Response::Iterm2, Response::Status],
+            vec![Response::Iterm2, Response::Kitty, Response::Status],
             vec![
                 Response::Kitty,
-                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::Iterm2CellSize {
+                    width: 8.0,
+                    height: 17.0,
+                    scale: Some(2.0),
+                },
                 Response::Status,
             ],
         ] {
@@ -1229,10 +1288,33 @@ mod tests {
     #[test]
     fn test_protocol_report_cell_size_alone_means_iterm2() {
         let responses = vec![
-            Response::ITerm2CellSize(8.0, 17.0, Some(1.0)),
+            Response::Iterm2CellSize {
+                width: 8.0,
+                height: 17.0,
+                scale: Some(1.0),
+            },
             Response::Status,
         ];
         assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
+    }
+
+    #[test]
+    fn test_bobcat_da1_flag_is_a_capability() {
+        let (proto, _, caps) =
+            interpret_parser_responses(vec![Response::Iterm2, Response::Status], &[]).unwrap();
+        assert_eq!(proto, Some(ProtocolType::Iterm2));
+        assert!(caps.contains(&Capability::Iterm2));
+    }
+
+    #[test]
+    fn test_xtversion_is_a_capability() {
+        let name = "WezTerm 20240203-110809-5046fc22".to_string();
+        let (_, _, caps) = interpret_parser_responses(
+            vec![Response::XtVersion(name.clone()), Response::Status],
+            &[],
+        )
+        .unwrap();
+        assert!(caps.contains(&Capability::XtVersion(name)));
     }
 
     #[test]
@@ -1254,8 +1336,12 @@ mod tests {
         assert!(caps.contains(&Capability::Sixel));
 
         let responses = vec![
-            Response::ITerm2,
-            Response::ITerm2CellSize(8.0, 17.0, Some(1.0)),
+            Response::Iterm2,
+            Response::Iterm2CellSize {
+                width: 8.0,
+                height: 17.0,
+                scale: Some(1.0),
+            },
             Response::Status,
         ];
         assert_eq!(proto_of(responses, &[ProtocolType::Iterm2]), None);
@@ -1267,8 +1353,15 @@ mod tests {
         // is no font size.
         let (proto, font_size, _) = interpret_parser_responses(
             vec![
-                Response::CellSize(8, 17),
-                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::CellSize {
+                    width: 8,
+                    height: 17,
+                },
+                Response::Iterm2CellSize {
+                    width: 8.0,
+                    height: 17.0,
+                    scale: Some(2.0),
+                },
                 Response::Status,
             ],
             &[ProtocolType::Iterm2],
@@ -1280,7 +1373,11 @@ mod tests {
 
         let (_, font_size, _) = interpret_parser_responses(
             vec![
-                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::Iterm2CellSize {
+                    width: 8.0,
+                    height: 17.0,
+                    scale: Some(2.0),
+                },
                 Response::Status,
             ],
             &[ProtocolType::Iterm2],
@@ -1293,7 +1390,11 @@ mod tests {
     fn test_font_size_old_iterm2_without_csi_16t_uses_report_cell_size() {
         // iTerm2 before 3.7.5 does not answer `[16t`, only `ReportCellSize`.
         let size = font_size_of(vec![
-            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::Iterm2CellSize {
+                width: 8.0,
+                height: 17.0,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (16, 34));
@@ -1302,7 +1403,14 @@ mod tests {
     #[test]
     fn test_font_size_without_csi_16t_and_without_scale_is_unknown() {
         let (_, font_size, _) = interpret_parser_responses(
-            vec![Response::ITerm2CellSize(8.0, 17.0, None), Response::Status],
+            vec![
+                Response::Iterm2CellSize {
+                    width: 8.0,
+                    height: 17.0,
+                    scale: None,
+                },
+                Response::Status,
+            ],
             &[],
         )
         .unwrap();
@@ -1367,16 +1475,30 @@ mod tests {
     fn test_font_size_iterm2_rounding_boundary() {
         // 8.5pt: iTerm2 answers `[16t` with `round(8.5) = 9`, and 17.5pt with 18.
         let size = font_size_of(vec![
-            Response::CellSize(9, 18),
-            Response::ITerm2CellSize(8.5, 17.5, Some(2.0)),
+            Response::CellSize {
+                width: 9,
+                height: 18,
+            },
+            Response::Iterm2CellSize {
+                width: 8.5,
+                height: 17.5,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (17, 35));
 
         // `[16t` of 8 is not `round(8.5)`, so this is not iTerm2: keep `[16t`.
         let size = font_size_of(vec![
-            Response::CellSize(8, 18),
-            Response::ITerm2CellSize(8.5, 17.5, Some(2.0)),
+            Response::CellSize {
+                width: 8,
+                height: 18,
+            },
+            Response::Iterm2CellSize {
+                width: 8.5,
+                height: 17.5,
+                scale: Some(2.0),
+            },
             Response::Status,
         ]);
         assert_eq!(size, (8, 18));

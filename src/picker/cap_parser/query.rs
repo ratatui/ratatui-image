@@ -1,0 +1,362 @@
+//! Writing the query.
+use std::fmt::Write;
+#[cfg(not(windows))]
+use std::os::fd::OwnedFd;
+
+use super::tmux_start_escape_end;
+use crate::picker::{ProtocolType, STDIN_READ_TIMEOUT_MILLIS};
+
+/// Extra query options
+pub struct QueryStdioOptions {
+    /// Timeout for the stdio query in milliseconds.
+    pub timeout_ms: i32,
+    /// Query for [Text Sizing Protocol]. The result can be checked by searching for
+    /// [crate::picker::Capability::TextSizingProtocol] in [crate::picker::Picker::capabilities].
+    ///
+    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol//>
+    pub text_sizing_protocol: bool,
+    /// Query the terminal background color. The result will be
+    /// [`crate::picker::Capability::Background`], with the RGB value, in the capabilities.
+    ///
+    /// For example, sixels have binary transparency which can make PNG images with an alpha
+    /// channel look quite bad. If the protocol is [`ProtocolType::Sixel`], and a
+    /// [`crate::picker::Capability::Background`] has been found, then it is possible to overlay
+    /// the [`image::RgbaImage`] over a flat rectangle with the background color before passing it
+    /// to [`crate::picker::Picker`]. This gives the effect of the alpha channel without an actual
+    /// alpha channel.
+    pub terminal_background_color_osc: bool,
+    /// Blacklist protocols from the detection query. Currently only [ProtocolType::Kitty] has any
+    /// effect on the query, the rest must be done when interpreting the responses.
+    pub blacklist_protocols: Vec<ProtocolType>,
+    /// Probe for, and use, kitty's `o=z` zlib transmission compression.
+    ///
+    /// **Off by default, and you probably want it off.** It optimises for
+    /// bandwidth at the cost of render latency: every transmit is deflated
+    /// first, which on a large photographic image costs tens to hundreds of
+    /// milliseconds of CPU per (re)transmit, and the terminal must inflate it
+    /// before it can draw. Turn it on when the link to the terminal is the
+    /// bottleneck, such as over SSH, and the images compress well (flat
+    /// colour, UI, pixel art).
+    pub kitty_compression: bool,
+    /// Probe POSIX shared memory objects for kitty image transmission instead of inline base64,
+    /// and use it if available.
+    ///
+    /// The SHM filename is a 128 bit random number, which fits in 22 Base64 characters.
+    /// This is below macos' 31 byte filename limit.
+    ///
+    /// The stdio query writes a one-pixel object under that name and asks the terminal to read it
+    /// back with the protocol's own query action (`a=q`).
+    ///
+    /// [`crate::picker::Capability::KittySharedMemory`] is reported only where the terminal
+    /// answered `OK`. The [`crate::picker::Picker`] instance picks this up and will use it
+    /// automatically.
+    ///
+    /// See <https://sw.kovidgoyal.net/kitty/graphics-protocol/#the-transmission-medium>.
+    ///
+    /// The probe's own object is unlinked with a drop guard once its replies are read, regardless
+    /// of the terminal's answer or behaviour.
+    /// For a successful transmit, this is a no-op. If the terminal didn't unlink it, then it also
+    /// should not have read it back.
+    ///
+    /// The name is `/rtui-` and those 22 characters, in URL-safe Base64 without padding: a fresh
+    /// one from [`QueryStdioOptions::probe_kitty_smo`].
+    pub kitty_shared_memory_object: Option<String>,
+    /// Use specific file descriptors instead of [`std::io::stdin()`] and [`std::io::stdout()`].
+    ///
+    /// Can be useful if stdio is already being used for piped data.
+    ///
+    /// Not supported on windows.
+    ///
+    /// ```rust
+    /// # use ratatui_image::picker::cap_parser::QueryStdioOptions;
+    /// let options = QueryStdioOptions {
+    ///     #[cfg(not(windows))]
+    ///     stdio: QueryStdioOptions::stdio_dev_tty().ok(),
+    ///     ..Default::default()
+    /// };
+    /// ```
+    ///
+    /// See `examples/dump.rs` for a program that reads data from stdin, and directly writes the
+    /// output to stdout, by using `/dev/tty`.
+    #[cfg(not(windows))]
+    pub stdio: Option<(OwnedFd, OwnedFd)>,
+}
+
+impl QueryStdioOptions {
+    /// A fresh name for [`QueryStdioOptions::kitty_shared_memory_object`], in the scheme its
+    /// transmits use.
+    #[cfg(not(windows))]
+    pub fn probe_kitty_smo() -> Option<String> {
+        let filename = crate::protocol::kitty::generate_shm_name();
+        Some(filename)
+    }
+    /// Helper for creating the stdin and stdout pair from `/dev/tty`.
+    #[cfg(not(windows))]
+    pub fn stdio_dev_tty() -> std::io::Result<(OwnedFd, OwnedFd)> {
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map(OwnedFd::from)?;
+        Ok((fd.try_clone()?, fd))
+    }
+}
+
+impl Default for QueryStdioOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: STDIN_READ_TIMEOUT_MILLIS,
+            text_sizing_protocol: false,
+            terminal_background_color_osc: false,
+            blacklist_protocols: Vec::new(),
+            kitty_compression: false,
+            kitty_shared_memory_object: None,
+            #[cfg(not(windows))]
+            stdio: None,
+        }
+    }
+}
+
+pub fn query(is_tmux: bool, options: &QueryStdioOptions) -> String {
+    let (start, escape, end) = tmux_start_escape_end(is_tmux);
+
+    let mut buf = String::with_capacity(100);
+    buf.push_str(start);
+
+    if !options.blacklist_protocols.contains(&ProtocolType::Kitty) {
+        // Kitty graphics
+        write!(buf, "{escape}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA{escape}\\").unwrap();
+
+        if options.kitty_compression {
+            // Kitty graphics transmission compression: the same one-pixel query
+            // with the payload deflated and `o=z` set. Its own image id tells the
+            // two replies apart. A successful reply will add `KittyCompression` to
+            // the capabilities.
+            const PROBE: &str = "eJxjYGAAAAADAAE="; // base64_simd::STANDARD.encode_to_string(zlib(&[0, 0, 0]))
+            write!(
+                buf,
+                "{escape}_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;{PROBE}{escape}\\"
+            )
+            .unwrap();
+        }
+
+        // Kitty shared memory transmission: probed by writing the same one RGBA
+        // pixel a real `t=s` transmit would, through the same two primitives
+        // (`kitty::generate_shm_name` + `kitty::shm_write`) a real transmit uses - not
+        // `kitty::transmit_shm` itself, since that builds a real `a=T` display
+        // escape and this probe needs the protocol's own `a=q` query shape
+        // wrapped around the same object instead.
+        // A successful reply adds `KittySharedMemory` to the capabilities.
+        // The SMO itself is unlinked by the caller or the terminal.
+        #[cfg(not(windows))]
+        if let Some(filename) = &options.kitty_shared_memory_object {
+            const PIXEL: [u8; 4] = [0, 0, 0, 0];
+            if crate::protocol::kitty::shm_write(filename, &PIXEL).is_ok() {
+                write!(buf, "{escape}_Gi=33,s=1,v=1,a=q,t=s,f=32;").unwrap();
+                base64_simd::STANDARD.encode_append(filename.as_bytes(), &mut buf);
+                write!(buf, "{escape}\\").unwrap();
+            }
+        }
+    }
+
+    // Device Attributes Report 1. Includes Sixel support, and in some cases iTerm2 support.
+    write!(buf, "{escape}[c").unwrap();
+
+    if !is_tmux {
+        // Device Attributes Report 2. Only to find out if we are inside tmux, which answers
+        // this itself (with `>84;0;0`, 84 being "T") instead of forwarding it to the terminal.
+        // The caller then repeats the query wrapped for tmux, if so.
+        write!(buf, "{escape}[>c").unwrap();
+    }
+
+    // XTVERSION: terminal name and version. Inside tmux only the wrapped copy of this query
+    // reaches the terminal, tmux answers the plain one itself with its own name.
+    write!(buf, "{escape}[>q").unwrap();
+
+    // Font size in pixels
+    write!(buf, "{escape}[16t").unwrap();
+
+    const BEL: &str = "\u{7}";
+
+    // Signal for iTerm2 protocol support.
+    // The font size units of this reply is in points, with an optional scale (display) factor.
+    // Ironically, we only need this information to work around iTerm2 *terminal* also wrongly
+    // replying to [16t in point size.
+    write!(buf, "{escape}]1337;ReportCellSize{BEL}").unwrap();
+
+    if options.terminal_background_color_osc {
+        // Background color
+        write!(buf, "{escape}]11;?{BEL}").unwrap();
+    }
+
+    if options.text_sizing_protocol {
+        // Send CPR (Cursor Position Report) and Text Sizing Protocol commands.
+        // https://sw.kovidgoyal.net/kitty/text-sizing-protocol/#detecting-if-the-terminal-supports-this-protocol
+        // We need to write a CPR, a resized space, and CPR again, to see if it moved the cursor
+        // correctly with extra width.
+        // Do it again for the scaling part of the protocol.
+        // See [Picker::interpret_parser_responses] for how the responses are interpreted - it
+        // differs slightly from the spec!
+        write!(
+            buf,
+            "{escape}[6n{escape}]66;w=2; {BEL}{escape}[6n{escape}]66;s=2; {BEL}{escape}[6n"
+        )
+        .unwrap();
+    }
+
+    // End with Device Status Report, implemented by all terminals, ensure that there is some
+    // response and we don't hang reading forever.
+    write!(buf, "{escape}[5n").unwrap();
+
+    write!(buf, "{end}").unwrap();
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QueryStdioOptions, query};
+    use crate::picker::ProtocolType;
+
+    #[test]
+    fn test_query_asks_for_iterm2_cell_size() {
+        let q = query(false, &QueryStdioOptions::default());
+        assert!(q.contains("\x1b]1337;ReportCellSize\x07"), "{q:?}");
+    }
+
+    #[test]
+    fn test_query_asks_xtversion_inside_and_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(query(false, &options).contains("\x1b[>q"));
+        assert!(query(true, &options).contains("\x1b\x1b[>q"));
+    }
+
+    #[test]
+    fn test_query_asks_da2_only_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(query(false, &options).contains("\x1b[>c"));
+        assert!(!query(true, &options).contains("[>c"));
+    }
+
+    #[test]
+    fn test_query_always_asks_da1() {
+        // DA1 carries both the sixel and the iTerm2 (Bobcat) flags.
+        for blacklist in [
+            vec![],
+            vec![ProtocolType::Sixel],
+            vec![ProtocolType::Sixel, ProtocolType::Iterm2],
+        ] {
+            let options = QueryStdioOptions {
+                blacklist_protocols: blacklist,
+                ..Default::default()
+            };
+            assert!(query(false, &options).contains("\x1b[c"));
+        }
+    }
+
+    /// The compression probe is off by default: it costs nothing when the
+    /// caller never asked for it, and `Capability::KittyCompression` can only
+    /// ever appear where the probe was sent.
+    #[test]
+    fn test_query_omits_compression_probe_by_default() {
+        let q = query(false, &QueryStdioOptions::default());
+        assert!(
+            !q.contains("_Gi=32"),
+            "the compression probe must be opt-in: {q}"
+        );
+    }
+
+    /// The compression probe is the kitty probe with a deflated payload, and the
+    /// terminal is asked rather than assumed: one that answers the plain query
+    /// but cannot inflate would drop every compressed image on the floor.
+    #[test]
+    fn test_query_carries_a_compressed_probe_when_opted_in() {
+        let q = query(
+            false,
+            &QueryStdioOptions {
+                kitty_compression: true,
+                ..Default::default()
+            },
+        );
+        let (_, rest) = q
+            .split_once("\x1b_Gi=32,s=1,v=1,a=q,t=d,f=24,o=z;")
+            .expect("the compressed probe is in the query");
+        let (payload, _) = rest.split_once("\x1b\\").expect("the probe is terminated");
+
+        // The payload has to be a real zlib stream of the one pixel `s=1,v=1`
+        // and `f=24` promise, or the answer means nothing.
+        let bytes = base64_simd::STANDARD
+            .decode_to_vec(payload)
+            .expect("the probe payload is base64");
+        let mut raw = Vec::new();
+        std::io::copy(&mut flate2::read::ZlibDecoder::new(&bytes[..]), &mut raw)
+            .expect("the probe payload is one zlib stream");
+        assert_eq!(raw, vec![0, 0, 0], "one RGB pixel, as f=24 s=1 v=1 says");
+    }
+
+    /// The shared memory probe is off by default, so
+    /// `Capability::KittySharedMemory` can only ever appear where the probe was
+    /// sent, and no object is created to clean up either.
+    #[test]
+    fn test_query_omits_shared_memory_probe_by_default() {
+        let q = query(false, &QueryStdioOptions::default());
+        assert!(
+            !q.contains("_Gi=33"),
+            "the shared memory probe must be opt-in: {q}"
+        );
+    }
+
+    /// The shared memory probe is the kitty probe with `t=s`, and its payload is
+    /// the NAME of a real object this call just wrote a pixel into — not a
+    /// placeholder — rather than pixels: a terminal on another machine cannot
+    /// open it, which is the whole point of asking. `query` hands the name back
+    /// so the caller can clean it up once the replies are read (see
+    /// `QueryStdioOptions::kitty_shared_memory_object`'s doc).
+    #[test]
+    #[cfg(not(windows))]
+    fn test_query_shared_memory_probe_writes_a_real_object_for_cleanup() {
+        let probe =
+            QueryStdioOptions::probe_kitty_smo().expect("this platform writes shared memory");
+        let name = probe.clone();
+
+        let q = query(
+            false,
+            &QueryStdioOptions {
+                kitty_shared_memory_object: Some(probe),
+                ..Default::default()
+            },
+        );
+
+        let (_, rest) = q
+            .split_once("\x1b_Gi=33,s=1,v=1,a=q,t=s,f=32;")
+            .expect("the shared memory probe is in the query");
+        let (payload, _) = rest.split_once("\x1b\\").expect("the probe is terminated");
+        let decoded = base64_simd::STANDARD
+            .decode_to_vec(payload)
+            .expect("the probe payload is base64");
+        let decoded = String::from_utf8(decoded).expect("the probe payload is an object name");
+        assert_eq!(
+            decoded, name,
+            "the escape names the exact object this call created"
+        );
+        assert!(
+            name.starts_with("/rtui-"),
+            "the same prefix a real transmit uses: {name}"
+        );
+
+        // The object is real, and holds the one RGBA pixel the probe promises
+        // (`f=32,s=1,v=1`) — not merely a name nothing backs.
+        let fd = rustix::shm::open(
+            name.as_str(),
+            rustix::shm::OFlags::RDONLY,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("the query wrote the object before naming it");
+        let size = rustix::fs::fstat(&fd).expect("stat the object").st_size;
+        assert!(size >= 4, "one RGBA pixel, got {size} bytes");
+        drop(fd);
+
+        // `query` only writes; cleanup is the caller's job (`Picker` unlinks it
+        // once the query's replies are read). Play that part here.
+        rustix::shm::unlink(name.as_str()).expect("the caller can unlink what query wrote");
+    }
+}
