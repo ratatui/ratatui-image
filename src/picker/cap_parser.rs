@@ -15,6 +15,7 @@ pub enum ResponseParseState {
     Unknown,
     CSIResponse,
     OSCResponse,
+    DCSResponse,
     KittyResponse,
 }
 
@@ -31,6 +32,10 @@ pub enum Response {
     Background(u8, u8, u8),
     Status,
     ITerm2,
+    /// The reply to Device Attributes 2 came from tmux itself.
+    Tmux,
+    /// XTVERSION: terminal name and version, like `WezTerm 20240203-110809-5046fc22`.
+    XtVersion(String),
 }
 
 /// Extra query options
@@ -216,6 +221,17 @@ impl Parser {
         // Device Attributes Report 1. Includes Sixel support, and in some cases iTerm2 support.
         write!(buf, "{escape}[c").unwrap();
 
+        if !is_tmux {
+            // Device Attributes Report 2. Only to find out if we are inside tmux, which answers
+            // this itself (with `>84;0;0`, 84 being "T") instead of forwarding it to the terminal.
+            // The caller then repeats the query wrapped for tmux, if so.
+            write!(buf, "{escape}[>c").unwrap();
+        }
+
+        // XTVERSION: terminal name and version. Inside tmux only the wrapped copy of this query
+        // reaches the terminal, tmux answers the plain one itself with its own name.
+        write!(buf, "{escape}[>q").unwrap();
+
         // Font size in pixels
         write!(buf, "{escape}[16t").unwrap();
 
@@ -267,6 +283,9 @@ impl Parser {
                         self.sequence = ResponseParseState::KittyResponse;
                     }
 
+                    ("P>", '|') => {
+                        self.sequence = ResponseParseState::DCSResponse;
+                    }
                     ("[", _) => {
                         self.sequence = ResponseParseState::CSIResponse;
                     }
@@ -297,6 +316,16 @@ impl Parser {
                         }
                         self.restart();
                         return caps;
+                    }
+                    'c' if self.data.starts_with("[>") => {
+                        // Device Attributes 2: `>type;version;rom`. Only tmux's type, 84, matters.
+                        let is_tmux = self.data[2..].split(';').next() == Some("84");
+                        self.restart();
+                        return if is_tmux {
+                            vec![Response::Tmux]
+                        } else {
+                            vec![]
+                        };
                     }
                     't' => {
                         let mut cell_size = None;
@@ -337,6 +366,17 @@ impl Parser {
                         self.data.push(next);
                     }
                 };
+            }
+            ResponseParseState::DCSResponse => {
+                self.data.push(next);
+                if let Some(body) = self.data.strip_suffix("\x1b\\") {
+                    // `P>|name version`
+                    let name = body.strip_prefix("P>|").unwrap_or_default().to_owned();
+                    self.restart();
+                    if !name.is_empty() {
+                        return vec![Response::XtVersion(name)];
+                    }
+                }
             }
             ResponseParseState::OSCResponse => {
                 self.data.push(next);
@@ -528,6 +568,66 @@ mod tests {
     fn test_query_asks_for_iterm2_cell_size() {
         let q = Parser::query(false, &QueryStdioOptions::default());
         assert!(q.contains("\x1b]1337;ReportCellSize\x07"), "{q:?}");
+    }
+
+    #[test]
+    fn test_parse_xtversion() {
+        let caps = parse("\x1bP>|WezTerm 20240203-110809\x1b\\\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![
+                Response::XtVersion("WezTerm 20240203-110809".to_string()),
+                Response::Status
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_xtversion_between_other_replies() {
+        let caps = parse("\x1b[6;7;14t\x1bP>|kitty(0.35.2)\x1b\\\x1b[?64;4c\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![
+                Response::CellSize(14, 7),
+                Response::XtVersion("kitty(0.35.2)".to_string()),
+                Response::Sixel,
+                Response::Status
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_empty_xtversion_is_ignored() {
+        assert_eq!(parse("\x1bP>|\x1b\\\x1b[0n"), vec![Response::Status]);
+    }
+
+    #[test]
+    fn test_query_asks_xtversion_inside_and_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(Parser::query(false, &options).contains("\x1b[>q"));
+        assert!(Parser::query(true, &options).contains("\x1b\x1b[>q"));
+    }
+
+    #[test]
+    fn test_parse_da2_from_tmux() {
+        let caps = parse("\x1b[>84;0;0c\x1b[0n");
+        assert_eq!(caps, vec![Response::Tmux, Response::Status]);
+    }
+
+    #[test]
+    fn test_parse_da2_from_other_terminals_is_ignored_and_does_not_swallow_replies() {
+        // Kitty, VTE, xterm.
+        for da2 in ["\x1b[>1;4000;44c", "\x1b[>65;7600;1c", "\x1b[>41;388;0c"] {
+            let caps = parse(&format!("{da2}\x1b[6;7;14t\x1b[0n"));
+            assert_eq!(caps, vec![Response::CellSize(14, 7), Response::Status]);
+        }
+    }
+
+    #[test]
+    fn test_query_asks_da2_only_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(Parser::query(false, &options).contains("\x1b[>c"));
+        assert!(!Parser::query(true, &options).contains("[>c"));
     }
 
     #[test]

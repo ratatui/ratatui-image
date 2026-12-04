@@ -3,7 +3,6 @@
 #[cfg(not(windows))]
 use std::os::fd::{AsFd, BorrowedFd};
 use std::{
-    env,
     io::{self},
     time::{Duration, Instant},
 };
@@ -55,6 +54,9 @@ pub enum Capability {
     Iterm2CellSize(f64, f64, Option<f64>),
     /// Reports supporting text sizing protocol.
     TextSizingProtocol,
+    /// The terminal queries are answered by tmux, so they have been repeated wrapped in tmux's
+    /// passthrough escape.
+    Tmux,
     /// Reports a background color.
     Background(u8, u8, u8),
 }
@@ -126,9 +128,7 @@ impl Picker {
     /// See [QueryStdioOptions] for documentation the exact options. Generally,
     ///
     /// The specific results of some of the options can be inspected on [Picker::capabilities].
-    pub fn from_query_stdio_with_options(mut options: QueryStdioOptions) -> Result<Self> {
-        let is_tmux = detect_tmux_from_env();
-
+    pub fn from_query_stdio_with_options(options: QueryStdioOptions) -> Result<Self> {
         // Kitty SMO drop guard, unlinks the SMO file if not cleared by terminal.
         #[cfg(not(windows))]
         let _kitty_smo_drop_guard = options
@@ -136,17 +136,26 @@ impl Picker {
             .as_ref()
             .map(|smo_filename| KittySmoProbeGuard(smo_filename.clone()));
 
-        let is_wezterm = env::var("WEZTERM_EXECUTABLE").is_ok_and(|s| !s.is_empty());
-        let is_konsole = env::var("KONSOLE_VERSION").is_ok_and(|s| !s.is_empty());
-        if is_wezterm || is_konsole {
-            // WezTerm could use Sixel, but iTerm2 (detected later is better).
-            // Konsole's Sixel implementation is buggy: https://github.com/ratatui/ratatui-image?tab=readme-ov-file#compatibility-matrix
-            // Neither implement the placeholder part of kitty correctly.
-            options.blacklist_protocols.push(ProtocolType::Kitty);
+        // Write and read to stdin to query protocol capabilities and font-size.
+        //
+        // Outside of tmux this is the one and only round. Inside tmux, the queries are answered by
+        // tmux itself, or dropped, instead of reaching the terminal. But tmux can be recognized by
+        // its answer to one of the queries, and in that case the queries are repeated, wrapped in
+        // tmux's passthrough escape, so that the terminal gets them.
+        let mut is_tmux = false;
+        let mut result = query_with_timeout(false, &options);
+        if let Ok((_, _, caps)) = &result
+            && caps.contains(&Capability::Tmux)
+        {
+            is_tmux = true;
+            enable_tmux_passthrough();
+            result = query_with_timeout(true, &options).map(|(proto, font_size, mut caps)| {
+                caps.push(Capability::Tmux);
+                (proto, font_size, caps)
+            });
         }
 
-        // Write and read to stdin to query protocol capabilities and font-size.
-        match query_with_timeout(is_tmux, options) {
+        match result {
             Ok((capability_proto, Some(font_size), caps)) => {
                 // IO-based detection is authoritative; env-based hints are fallbacks
                 // (env vars like KITTY_WINDOW_ID can be stale in tmux sessions).
@@ -182,6 +191,9 @@ impl Picker {
 
     /// Create a picker that is guaranteed to only work with Halfblocks.
     ///
+    /// Nothing is queried, so tmux is not detected: [Picker::tmux_detected] is `false`. Use
+    /// [Picker::from_query_stdio] instead if another protocol is going to be set later on.
+    ///
     /// # Example
     /// ```rust
     /// use ratatui_image::picker::Picker;
@@ -189,12 +201,13 @@ impl Picker {
     /// let mut picker = Picker::halfblocks();
     /// ```
     pub fn halfblocks() -> Self {
-        // Detect tmux, ignore iTerm2 as we don't have font-size.
+        // Nothing is queried here, so there is no way to detect tmux. Halfblocks are plain text,
+        // which does not need to know.
         Self {
             font_size: FontSize::new(10, 20),
             background_color: None,
             protocol_type: ProtocolType::Halfblocks,
-            is_tmux: detect_tmux_from_env(),
+            is_tmux: false,
             capabilities: Vec::new(),
             kitty_alternate_ids: false,
         }
@@ -215,11 +228,11 @@ impl Picker {
         self.font_size
     }
 
-    /// Whether launch-time detection (from `TERM`/`TERM_PROGRAM`) concluded this
-    /// app is running inside tmux.
+    /// Whether the terminal query found this app to be running inside tmux, which answers one of
+    /// the queries itself.
     ///
-    /// This is a best-effort guess, not a guarantee — tmux does not announce
-    /// itself unambiguously in every configuration.
+    /// Always `false` for [Picker::halfblocks], which queries nothing, and for a
+    /// [Picker::from_query_stdio] where the terminal did not answer at all.
     pub fn tmux_detected(&self) -> bool {
         self.is_tmux
     }
@@ -335,23 +348,15 @@ static DEFAULT_PICKER: Picker = Picker {
     kitty_alternate_ids: false,
 };
 
-fn detect_tmux_from_env() -> bool {
-    // Check if we're inside tmux.
-    if !env::var("TERM").is_ok_and(|term| term.starts_with("tmux"))
-        && !env::var("TERM_PROGRAM").is_ok_and(|term_program| term_program == "tmux")
-    {
-        return false;
-    }
-
+/// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
+fn enable_tmux_passthrough() {
     let _ = std::process::Command::new("tmux")
         .args(["set", "-p", "allow-passthrough", "on"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .and_then(|mut child| child.wait()); // wait(), for check_device_attrs.
-
-    true
+        .and_then(|mut child| child.wait()); // wait(), for the option to be set before the query.
 }
 
 #[cfg(not(windows))]
@@ -436,6 +441,35 @@ fn font_size_fallback() -> Option<FontSize> {
     Some(FontSize::new(x / cols, y / rows))
 }
 
+/// The blacklist, plus the protocols that are known to be broken in the terminal that answered
+/// XTVERSION. Inside tmux this is the name of the terminal underneath, if the query got through.
+fn blacklisted_by_terminal(
+    responses: &[Response],
+    blacklist_protocols: &[ProtocolType],
+) -> Vec<ProtocolType> {
+    let mut blacklist_protocols = blacklist_protocols.to_vec();
+    for response in responses {
+        if let Response::XtVersion(name) = response {
+            if name.starts_with("Konsole ") {
+                // Konsole erases every image to the right of the cells cleared before drawing
+                // an image (`Screen::clearImage` does not check the end column), so only some
+                // images survive, with both iTerm2 and Sixel.
+                // TODO: open issue, MR, track it and remove blacklist once released.
+                blacklist_protocols.push(ProtocolType::Sixel);
+                blacklist_protocols.push(ProtocolType::Iterm2);
+            }
+            // These terminals do implement Kitty, but not the unicode-placeholders part.
+            if name.starts_with("WezTerm ")
+                || name.starts_with("Konsole ")
+                || name.starts_with("contour ")
+            {
+                blacklist_protocols.push(ProtocolType::Kitty);
+            }
+        }
+    }
+    blacklist_protocols
+}
+
 fn interpret_parser_responses(
     responses: Vec<Response>,
     blacklist_protocols: &[ProtocolType],
@@ -443,6 +477,8 @@ fn interpret_parser_responses(
     if responses.is_empty() {
         return Err(Errors::NoCap);
     }
+
+    let blacklist_protocols = &blacklisted_by_terminal(&responses, blacklist_protocols);
 
     let mut proto = None;
     let mut font_size = None;
@@ -487,6 +523,8 @@ fn interpret_parser_responses(
                 }
                 None
             }
+            Response::Tmux => Some(Capability::Tmux),
+            Response::XtVersion(_) => None,
             Response::RectangularOps => Some(Capability::RectangularOps),
             Response::KittyCompression => Some(Capability::KittyCompression),
             Response::KittySharedMemory => Some(Capability::KittySharedMemory),
@@ -571,11 +609,13 @@ fn fontsize_from_points(width_p: f64, height_p: f64, scale: f64) -> Option<FontS
 
 fn query_with_timeout(
     is_tmux: bool,
-    mut options: QueryStdioOptions,
+    options: &QueryStdioOptions,
 ) -> Result<(Option<ProtocolType>, Option<FontSize>, Vec<Capability>)> {
     // Send several control sequences at once:
     // `_Gi=...`: Kitty graphics support.
     // `[c`: Capabilities including sixels.
+    // `[>c`: Only to detect tmux, which answers it itself. See `from_query_stdio_with_options`.
+    // `[>q`: XTVERSION, to avoid Kitty in WezTerm and Konsole. See `blacklisted_by_terminal`.
     // `[16t`: Cell-size (perhaps we should also do `[14t`).
     // `[1337n`: iTerm2 (some terminals implement the protocol but sadly not this custom CSI)
     // `[5n`: Device Status Report, implemented by all terminals, ensure that there is some
@@ -584,14 +624,14 @@ fn query_with_timeout(
 
     #[cfg(not(windows))]
     {
-        let stdio = options.stdio.take();
-        let (stdin, stdout) = stdio
+        let (stdin, stdout) = options
+            .stdio
             .as_ref()
             .map(|(stdin, stdout)| (stdin.as_fd(), stdout.as_fd()))
             .unwrap_or_else(|| (rustix::stdio::stdin(), rustix::stdio::stdout()));
 
         let disable_raw_mode = enable_raw_mode(stdin)?;
-        let query = Parser::query(is_tmux, &options);
+        let query = Parser::query(is_tmux, options);
         let responses = rustix::io::write(stdout, query.as_bytes())
             .map_err(Errors::from)
             .and_then(|_| poll_and_parse(stdin, timeout_ms));
@@ -603,7 +643,7 @@ fn query_with_timeout(
     {
         use std::io::Write as _;
         let disable_raw_mode = enable_raw_mode()?;
-        let query = Parser::query(is_tmux, &options);
+        let query = Parser::query(is_tmux, options);
         let mut stdout = io::stdout();
         let responses = stdout
             .write_all(query.as_bytes())
@@ -867,10 +907,107 @@ mod tests {
             stdio: stdio(&slave),
             ..Default::default()
         };
-        let result = super::query_with_timeout(false, options);
+        let result = super::query_with_timeout(false, &options);
 
         assert!(matches!(result, Err(Errors::NoStdinResponse)));
         assert!(tcgetattr(&slave).unwrap().local_modes.contains(modes));
+    }
+
+    /// A fake tmux on the other end of a pty: it answers the plain query by itself, as tmux does
+    /// (DA2 and status, nothing else), and only answers the query for the terminal once it comes
+    /// wrapped in tmux's passthrough escape.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_query_repeats_wrapped_inside_tmux() {
+        use rustix::io::{read, write};
+
+        let (master, slave) = pty();
+        let fake_tmux = std::thread::spawn(move || {
+            let mut received = String::new();
+            let mut round = |reply: &str, end: &str| {
+                let mut buf = [0u8; 1024];
+                let mut data = String::new();
+                while !data.ends_with(end) {
+                    let n = read(&master, &mut buf).expect("read the query");
+                    data.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                write(&master, reply.as_bytes()).expect("write the reply");
+                received.push_str(&data);
+                data
+            };
+            let plain = round("\x1b[>84;0;0c\x1bP>|tmux 3.5a\x1b\\\x1b[0n", "\x1b[5n");
+            // The terminal underneath is WezTerm, which has a Kitty reply that must not be used.
+            let wrapped = round(
+                "\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1bP>|WezTerm 20240203\x1b\\\x1b[6;20;10t\x1b[0n",
+                "\x1b[5n\x1b\\",
+            );
+            // The master must outlive the query, or the slave reads EIO.
+            (plain, wrapped, master)
+        });
+
+        let options = QueryStdioOptions {
+            timeout_ms: 5000,
+            stdio: stdio(&slave),
+            ..Default::default()
+        };
+        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (plain, wrapped, _master) = fake_tmux.join().unwrap();
+
+        assert!(plain.contains("\x1b[>c"), "{plain:?}");
+        assert!(plain.contains("\x1b[>q"), "{plain:?}");
+        assert!(!plain.contains("\x1bPtmux;"), "{plain:?}");
+        assert!(wrapped.starts_with("\x1bPtmux;"), "{wrapped:?}");
+        assert!(!wrapped.contains("\x1b\x1b[>c"), "{wrapped:?}");
+        assert!(wrapped.contains("\x1b\x1b[>q"), "{wrapped:?}");
+        assert!(picker.tmux_detected());
+        assert!(picker.capabilities().contains(&Capability::Tmux));
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        assert_eq!(
+            (picker.font_size().width, picker.font_size().height),
+            (10, 20)
+        );
+    }
+
+    /// Outside tmux there is one round only, even though DA2 is answered by any terminal.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_query_is_not_repeated_outside_tmux() {
+        use rustix::io::{read, write};
+
+        let (master, slave) = pty();
+        let terminal = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let mut data = String::new();
+            while !data.ends_with("\x1b[5n") {
+                let n = read(&master, &mut buf).expect("read the query");
+                data.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            // DA1 with sixel, DA2 as sent by any terminal, then the rest.
+            write(
+                &master,
+                "\x1b[?62;4c\x1b[>1;4000;44c\x1b[6;20;10t\x1b[0n".as_bytes(),
+            )
+            .expect("write the reply");
+            // The master must outlive the query, or the slave reads EIO.
+            (data, master)
+        });
+
+        let options = QueryStdioOptions {
+            timeout_ms: 5000,
+            stdio: stdio(&slave),
+            ..Default::default()
+        };
+        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (data, _master) = terminal.join().unwrap();
+
+        assert!(!data.contains("\x1bPtmux;"), "{data:?}");
+        assert!(!picker.tmux_detected());
+        assert!(!picker.capabilities().contains(&Capability::Tmux));
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        assert_eq!(
+            (picker.font_size().width, picker.font_size().height),
+            (10, 20)
+        );
     }
 
     #[test]
@@ -1170,6 +1307,53 @@ mod tests {
         )
         .unwrap();
         assert!(font_size.is_none());
+    }
+
+    #[test]
+    fn test_xtversion_of_wezterm_and_contour_blacklists_kitty() {
+        for name in ["WezTerm 20240203-110809-5046fc22", "contour 0.6.2.8008"] {
+            let responses = vec![
+                Response::Kitty,
+                Response::Sixel,
+                Response::XtVersion(name.to_string()),
+                Response::Status,
+            ];
+            assert_eq!(
+                proto_of(responses, &[]),
+                Some(ProtocolType::Sixel),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_xtversion_of_konsole_blacklists_all_graphics_protocols() {
+        let responses = vec![
+            Response::Kitty,
+            Response::Sixel,
+            Response::CellSize(7, 14),
+            Response::ITerm2CellSize(7.0, 14.0, Some(1.0)),
+            Response::XtVersion("Konsole 24.12.3".to_string()),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(responses, &[]), None);
+    }
+
+    #[test]
+    fn test_xtversion_of_other_terminals_keeps_kitty() {
+        for name in ["kitty(0.35.2)", "ghostty 1.0.0", "tmux 3.5a", "WezTermish"] {
+            let responses = vec![
+                Response::Kitty,
+                Response::Sixel,
+                Response::XtVersion(name.to_string()),
+                Response::Status,
+            ];
+            assert_eq!(
+                proto_of(responses, &[]),
+                Some(ProtocolType::Kitty),
+                "{name}"
+            );
+        }
     }
 
     #[test]
