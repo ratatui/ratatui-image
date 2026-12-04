@@ -14,7 +14,9 @@ use ratatui::{
 };
 
 use super::{ProtocolTrait, StatefulProtocolTrait, clear_area};
-use crate::{Result, errors::Errors, picker::cap_parser::Parser, protocol::UNIT_WIDTH};
+use crate::{
+    Result, errors::Errors, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH,
+};
 
 #[derive(Clone, Default)]
 pub struct Sixel {
@@ -39,7 +41,7 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool) -> Result<String> {
     let (w, h) = (img.width(), img.height());
     let img_rgba8 = img.to_rgba8();
     let bytes = img_rgba8.as_raw();
-    let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
+    let (start, escape, end) = tmux_start_escape_end(is_tmux);
 
     let width = size.width;
     let height = size.height;

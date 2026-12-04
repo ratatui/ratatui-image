@@ -425,6 +425,8 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
                 Span::from("a").green(),
                 Span::from(": toggle animation"),
             ]),
+            Line::from(vec![Span::from("Caps").green(), Span::from(":")]),
+            Line::from(vec![Span::from(format!("{:?}", app.picker.capabilities()))]),
         ]),
         area,
     );
