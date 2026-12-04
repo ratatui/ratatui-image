@@ -25,12 +25,12 @@ pub enum Response {
     RectangularOps,
     KittyCompression,
     KittySharedMemory,
-    CellSize(Option<(u16, u16)>),
-    /// iTerm2's `ReportCellSize`, scaled from points to device pixels.
-    DeviceCellSize(u16, u16),
+    CellSize(u16, u16),
+    ITerm2CellSize(f64, f64, Option<f64>),
     CursorPositionReport(u16, u16),
     Background(u8, u8, u8),
     Status,
+    ITerm2,
 }
 
 /// Extra query options
@@ -52,9 +52,8 @@ pub struct QueryStdioOptions {
     /// to [`crate::picker::Picker`]. This gives the effect of the alpha channel without an actual
     /// alpha channel.
     pub terminal_background_color_osc: bool,
-    /// Blacklist protocols from the detection query. Currently only kitty can be detected, so that
-    /// is the only ProtocolType that can have any effect here.
-    /// [`crate::picker::Picker`] currently sets ProtocolType::Kitty for WezTerm and Konsole.
+    /// Blacklist protocols from the detection query. Currently only [ProtocolType::Kitty] has any
+    /// effect on the query, the rest must be done when interpreting the responses.
     pub blacklist_protocols: Vec<ProtocolType>,
     /// Probe for, and use, kitty's `o=z` zlib transmission compression.
     ///
@@ -186,9 +185,9 @@ impl Parser {
     /// Windows), this also creates a shared memory object with that name, and leaves it behind.
     ///
     /// To avoid that, set it to `None`. Otherwise, unlink the object after reading the replies
-    /// (clone the name first, `options` is moved), with `rustix::shm::unlink`.
+    /// with `rustix::shm::unlink`.
     /// [`crate::picker::Picker::from_query_stdio_with_options`] already does this.
-    pub fn query(is_tmux: bool, options: QueryStdioOptions) -> String {
+    pub fn query(is_tmux: bool, options: &QueryStdioOptions) -> String {
         let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
 
         let mut buf = String::with_capacity(100);
@@ -220,9 +219,9 @@ impl Parser {
             // A successful reply adds `KittySharedMemory` to the capabilities.
             // The SMO itself is unlinked by the caller or the terminal.
             #[cfg(not(windows))]
-            if let Some(filename) = options.kitty_shared_memory_object {
+            if let Some(filename) = &options.kitty_shared_memory_object {
                 const PIXEL: [u8; 4] = [0, 0, 0, 0];
-                if crate::protocol::kitty::shm_write(&filename, &PIXEL).is_ok() {
+                if crate::protocol::kitty::shm_write(filename, &PIXEL).is_ok() {
                     write!(buf, "{escape}_Gi=33,s=1,v=1,a=q,t=s,f=32;").unwrap();
                     base64_simd::STANDARD.encode_append(filename.as_bytes(), &mut buf);
                     write!(buf, "{escape}\\").unwrap();
@@ -230,21 +229,18 @@ impl Parser {
             }
         }
 
-        if !options.blacklist_protocols.contains(&ProtocolType::Sixel) {
-            // Device Attributes Report 1 (sixel support)
-            write!(buf, "{escape}[c").unwrap();
-        }
+        // Device Attributes Report 1. Includes Sixel support, and in some cases iTerm2 support.
+        write!(buf, "{escape}[c").unwrap();
 
         // Font size in pixels
         write!(buf, "{escape}[16t").unwrap();
 
-        // iTerm2 proprietary, unknown response, untested so far.
-        //write!(buf, "{escape}[1337n").unwrap();
-
         const BEL: &str = "\u{7}";
 
-        // iTerm2 answers `[16t` in points but draws images at one pixel per device pixel. This
-        // reply also carries the scale (2 on Retina).
+        // Signal for iTerm2 protocol support.
+        // The font size units of this reply is in points, with an optional scale (display) factor.
+        // Ironically, we only need this information to work around iTerm2 *terminal* also wrongly
+        // replying to [16t in point size.
         write!(buf, "{escape}]1337;ReportCellSize{BEL}").unwrap();
 
         if options.terminal_background_color_osc {
@@ -310,6 +306,8 @@ impl Parser {
                             match cap {
                                 "4" => caps.push(Response::Sixel),
                                 "28" => caps.push(Response::RectangularOps),
+                                // Only bobcat terminal is known to send 1337.
+                                "1337" => caps.push(Response::ITerm2),
                                 _ => {}
                             }
                         }
@@ -327,7 +325,9 @@ impl Parser {
                             }
                         }
                         self.restart();
-                        return vec![Response::CellSize(cell_size)];
+                        return cell_size
+                            .map(|(w, h)| vec![Response::CellSize(w, h)])
+                            .unwrap_or_else(Vec::new);
                     }
                     'R' => {
                         let mut cursor_pos = None;
@@ -357,11 +357,16 @@ impl Parser {
             ResponseParseState::OSCResponse => {
                 self.data.push(next);
                 if next == '\u{7}' || self.data.ends_with("\x1b\\") {
-                    if let Some(fields) = self.data.strip_prefix("]1337;ReportCellSize=") {
+                    if let Some(fields) = self
+                        .data
+                        .strip_prefix("]1337;ReportCellSize=")
+                        .and_then(|s| s.strip_suffix('\x07').or_else(|| s.strip_suffix("\x1b\\")))
+                    {
                         let response = device_cell_size(fields);
                         self.restart();
-                        return response.into_iter().collect();
+                        return response.map(|r| vec![r]).unwrap_or_default();
                     }
+
                     let Some(rgb) = self.data.split("rgb:").nth(1) else {
                         return self.restart();
                     };
@@ -411,20 +416,14 @@ impl Parser {
     }
 }
 
-/// Parse `height;width[;scale]`, in points, into the cell size in device pixels.
+/// Parse `height;width[;scale]`, in points and scale, as floating point numbers.
+/// Scale is optional. Picker later ignores everything but scale=2.0, but that's not the parser's concern.
 fn device_cell_size(fields: &str) -> Option<Response> {
-    let fields = fields.trim_end_matches(['\x07', '\x1b', '\\']);
     let mut values = fields.split(';').map(|value| value.parse::<f64>().ok());
     let height = values.next()??;
     let width = values.next()??;
-    let scale = values.next().flatten().unwrap_or(1.0);
-    let pixels = |points: f64| {
-        let pixels = (points * scale).round();
-        (1.0..=f64::from(u16::MAX))
-            .contains(&pixels)
-            .then_some(pixels as u16)
-    };
-    Some(Response::DeviceCellSize(pixels(width)?, pixels(height)?))
+    let scale = values.next().flatten();
+    Some(Response::ITerm2CellSize(width, height, scale))
 }
 
 #[cfg(test)]
@@ -432,6 +431,7 @@ mod tests {
     use std::assert_eq;
 
     use super::{Parser, QueryStdioOptions, Response};
+    use crate::picker::ProtocolType;
 
     fn parse(response: &str) -> Vec<Response> {
         let mut parser = Parser::new();
@@ -452,7 +452,7 @@ mod tests {
             vec![
                 Response::Kitty,
                 Response::Sixel,
-                Response::CellSize(Some((14, 7))),
+                Response::CellSize(14, 7),
                 Response::CursorPositionReport(6, 6),
                 Response::CursorPositionReport(7, 7),
                 Response::CursorPositionReport(6, 6),
@@ -476,10 +476,7 @@ mod tests {
     #[test]
     fn test_parse_inner_garbage() {
         let caps = parse("\x1b[6;7;14t\x1bgarbage...\x1b[?64;5c\x1b[0n");
-        assert_eq!(
-            caps,
-            vec![Response::CellSize(Some((14, 7))), Response::Status]
-        );
+        assert_eq!(caps, vec![Response::CellSize(14, 7), Response::Status]);
     }
 
     #[test]
@@ -488,8 +485,8 @@ mod tests {
         assert_eq!(
             caps,
             vec![
-                Response::CellSize(Some((8, 17))),
-                Response::DeviceCellSize(16, 34),
+                Response::CellSize(8, 17),
+                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
                 Response::Status,
             ],
         );
@@ -500,7 +497,7 @@ mod tests {
         let caps = parse("\x1b]1337;ReportCellSize=17.5;8.25\x07\x1b[0n");
         assert_eq!(
             caps,
-            vec![Response::DeviceCellSize(8, 18), Response::Status]
+            vec![Response::ITerm2CellSize(8.25, 17.5, None), Response::Status]
         );
     }
 
@@ -511,25 +508,59 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_iterm2_report_cell_size_garbage_scale() {
+        let caps = parse("\x1b]1337;ReportCellSize=17;8;x\x07\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![Response::ITerm2CellSize(8.0, 17.0, None), Response::Status]
+        );
+    }
+
+    #[test]
+    fn test_parse_iterm2_report_cell_size_bel_and_st_terminators() {
+        let bel = parse("\x1b]1337;ReportCellSize=17;8;2\x07");
+        let st = parse("\x1b]1337;ReportCellSize=17;8;2\x1b\\");
+        assert_eq!(bel, vec![Response::ITerm2CellSize(8.0, 17.0, Some(2.0))]);
+        assert_eq!(bel, st);
+    }
+
+    #[test]
+    fn test_parse_da1_iterm2_flag() {
+        // Bobcat advertises iTerm2 images as `1337` next to sixel `4`.
+        let caps = parse("\x1b[?62;4;1337c\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![Response::Sixel, Response::ITerm2, Response::Status]
+        );
+    }
+
+    #[test]
+    fn test_parse_da1_iterm2_flag_matches_exactly() {
+        assert_eq!(parse("\x1b[?62;13370;133c"), vec![]);
+        assert_eq!(parse("\x1b[?65;22;52c"), vec![]);
+    }
+
+    #[test]
     fn test_query_asks_for_iterm2_cell_size() {
-        let q = Parser::query(false, QueryStdioOptions::default());
+        let q = Parser::query(false, &QueryStdioOptions::default());
         assert!(q.contains("\x1b]1337;ReportCellSize\x07"), "{q:?}");
     }
 
-    // #[test]
-    // fn test_parse_incomplete_support_in_text_sizing_protocol() {
-    // let caps = parse("\x1b[6;7;14t\x1b[6;6R\x1b[7;7R\x1b[6;6R\x1b[0n");
-    // assert_eq!(
-    // caps,
-    // vec![
-    // Response::CellSize(Some((14, 7))),
-    // Response::CursorPositionReport(6, 6),
-    // Response::CursorPositionReport(7, 7),
-    // Response::CursorPositionReport(6, 6),
-    // Response::Status,
-    // ],
-    // );
-    // }
+    #[test]
+    fn test_query_always_asks_da1() {
+        // DA1 carries both the sixel and the iTerm2 (Bobcat) flags.
+        for blacklist in [
+            vec![],
+            vec![ProtocolType::Sixel],
+            vec![ProtocolType::Sixel, ProtocolType::Iterm2],
+        ] {
+            let options = QueryStdioOptions {
+                blacklist_protocols: blacklist,
+                ..Default::default()
+            };
+            assert!(Parser::query(false, &options).contains("\x1b[c"));
+        }
+    }
 
     /// The compression probe is off by default: it costs nothing when the
     /// caller never asked for it, and `Capability::KittyCompression` can only
@@ -538,7 +569,7 @@ mod tests {
     fn test_query_omits_compression_probe_by_default() {
         let q = Parser::query(
             false,
-            QueryStdioOptions {
+            &QueryStdioOptions {
                 kitty_shared_memory_object: None,
                 ..Default::default()
             },
@@ -556,7 +587,7 @@ mod tests {
     fn test_query_carries_a_compressed_probe_when_opted_in() {
         let q = Parser::query(
             false,
-            QueryStdioOptions {
+            &QueryStdioOptions {
                 kitty_compression: true,
                 kitty_shared_memory_object: None,
                 ..Default::default()
@@ -623,7 +654,7 @@ mod tests {
 
         let q = Parser::query(
             false,
-            QueryStdioOptions {
+            &QueryStdioOptions {
                 kitty_shared_memory_object: Some(probe),
                 ..Default::default()
             },
