@@ -278,7 +278,7 @@ mod sixel_slice {
     use self_cell::self_cell;
 
     use crate::{
-        picker::cap_parser::Parser,
+        picker::cap_parser::tmux_start_escape_end,
         protocol::{
             clear_area,
             sixel::{self, Sixel},
@@ -350,7 +350,7 @@ mod sixel_slice {
             width: u16,
             height: u16,
         ) -> String {
-            let (start, escape, end) = Parser::tmux_start_escape_end(self.is_tmux);
+            let (start, escape, end) = tmux_start_escape_end(self.is_tmux);
 
             let mut data = String::from(start);
             clear_area(&mut data, escape, width, height);
