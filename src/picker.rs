@@ -3,7 +3,6 @@
 #[cfg(not(windows))]
 use std::os::fd::{AsFd, BorrowedFd};
 use std::{
-    env,
     io::{self},
     time::{Duration, Instant},
 };
@@ -49,10 +48,15 @@ pub enum Capability {
     /// A kitty image has been transmitted as a POSIX shared-memory-object,
     /// and the terminal has unlinked it, signaling reception.
     KittySharedMemory,
-    /// Reports font size in pixels.
-    CellSize(Option<(u16, u16)>),
+    /// Font size in pixels.
+    CellSize(u16, u16),
+    /// iTerm2 font size in points with scale
+    Iterm2CellSize(f64, f64, Option<f64>),
     /// Reports supporting text sizing protocol.
     TextSizingProtocol,
+    /// The terminal queries are answered by tmux, so they have been repeated wrapped in tmux's
+    /// passthrough escape.
+    Tmux,
     /// Reports a background color.
     Background(u8, u8, u8),
 }
@@ -124,10 +128,7 @@ impl Picker {
     /// See [QueryStdioOptions] for documentation the exact options. Generally,
     ///
     /// The specific results of some of the options can be inspected on [Picker::capabilities].
-    pub fn from_query_stdio_with_options(mut options: QueryStdioOptions) -> Result<Self> {
-        // Detect tmux, and only if positive then take some risky guess for iTerm2 support.
-        let (is_tmux, tmux_proto) = detect_tmux_and_outer_protocol_from_env();
-
+    pub fn from_query_stdio_with_options(options: QueryStdioOptions) -> Result<Self> {
         // Kitty SMO drop guard, unlinks the SMO file if not cleared by terminal.
         #[cfg(not(windows))]
         let _kitty_smo_drop_guard = options
@@ -135,26 +136,30 @@ impl Picker {
             .as_ref()
             .map(|smo_filename| KittySmoProbeGuard(smo_filename.clone()));
 
-        let is_wezterm = env::var("WEZTERM_EXECUTABLE").is_ok_and(|s| !s.is_empty());
-        let is_konsole = env::var("KONSOLE_VERSION").is_ok_and(|s| !s.is_empty());
-        if is_wezterm || is_konsole {
-            // WezTerm could use Sixel, but iTerm2 (detected later is better).
-            // Konsole's Sixel implementation is buggy: https://github.com/ratatui/ratatui-image?tab=readme-ov-file#compatibility-matrix
-            // Neither implement the placeholder part of kitty correctly.
-            options.blacklist_protocols = vec![ProtocolType::Kitty, ProtocolType::Sixel];
+        // Write and read to stdin to query protocol capabilities and font-size.
+        //
+        // Outside of tmux this is the one and only round. Inside tmux, the queries are answered by
+        // tmux itself, or dropped, instead of reaching the terminal. But tmux can be recognized by
+        // its answer to one of the queries, and in that case the queries are repeated, wrapped in
+        // tmux's passthrough escape, so that the terminal gets them.
+        let mut is_tmux = false;
+        let mut result = query_with_timeout(false, &options);
+        if let Ok((_, _, caps)) = &result
+            && caps.contains(&Capability::Tmux)
+        {
+            is_tmux = true;
+            enable_tmux_passthrough();
+            result = query_with_timeout(true, &options).map(|(proto, font_size, mut caps)| {
+                caps.push(Capability::Tmux);
+                (proto, font_size, caps)
+            });
         }
 
-        // Write and read to stdin to query protocol capabilities and font-size.
-        match query_with_timeout(is_tmux, options) {
+        match result {
             Ok((capability_proto, Some(font_size), caps)) => {
-                let iterm2_proto = iterm2_from_env();
-
                 // IO-based detection is authoritative; env-based hints are fallbacks
                 // (env vars like KITTY_WINDOW_ID can be stale in tmux sessions).
-                let protocol_type = capability_proto
-                    .or(tmux_proto)
-                    .or(iterm2_proto)
-                    .unwrap_or(ProtocolType::Halfblocks);
+                let protocol_type = capability_proto.unwrap_or(ProtocolType::Halfblocks);
 
                 Ok(Self {
                     font_size,
@@ -165,16 +170,15 @@ impl Picker {
                     kitty_alternate_ids: false,
                 })
             }
-            // The terminal did not answer the query, but it may still be possible to figure out
-            // the font-size with an ioctl, and env vars may still hint at iTerm2 support. This
-            // happens for example on Windows ConPTY, which does not reliably deliver the
-            // responses to the child process.
-            Ok((_, None, _)) // No font-size, cannot operate with any graphics protocol.
-            | Err(Errors::NoCap | Errors::NoStdinResponse) => {
+            // The terminal did not answer the query.
+            // There is no way to get the font-size from ioctl / tcgetattr with enough reliability.
+            // Cannot operate with any graphics protocol.
+            Ok((_, None, _)) | Err(Errors::NoCap | Errors::NoStdinResponse) => {
                 let mut picker = DEFAULT_PICKER.clone();
                 picker.is_tmux = is_tmux;
                 // We can only allow ioctl tcgetwinsize for font-size for halfblocks, where it
-                // doesn't matter if it's not precise.
+                // doesn't matter if it's not precise. The font-size is only used to infer an
+                // approximate mapping of pixels to ASCII art.
                 #[cfg(not(windows))]
                 if let Some(ioctl_fontsize) = font_size_fallback() {
                     picker.font_size = ioctl_fontsize;
@@ -187,6 +191,9 @@ impl Picker {
 
     /// Create a picker that is guaranteed to only work with Halfblocks.
     ///
+    /// Nothing is queried, so tmux is not detected: [Picker::tmux_detected] is `false`. Use
+    /// [Picker::from_query_stdio] instead if another protocol is going to be set later on.
+    ///
     /// # Example
     /// ```rust
     /// use ratatui_image::picker::Picker;
@@ -194,40 +201,13 @@ impl Picker {
     /// let mut picker = Picker::halfblocks();
     /// ```
     pub fn halfblocks() -> Self {
-        // Detect tmux, ignore iTerm2 as we don't have font-size.
-        let (is_tmux, _tmux_proto) = detect_tmux_and_outer_protocol_from_env();
-
+        // Nothing is queried here, so there is no way to detect tmux. Halfblocks are plain text,
+        // which does not need to know.
         Self {
             font_size: FontSize::new(10, 20),
             background_color: None,
             protocol_type: ProtocolType::Halfblocks,
-            is_tmux,
-            capabilities: Vec::new(),
-            kitty_alternate_ids: false,
-        }
-    }
-
-    /// Create a picker from a given terminal [FontSize].
-    #[deprecated(
-        since = "9.0.0",
-        note = "use `from_query_stdio` or `halfblocks` instead"
-    )]
-    pub fn from_fontsize(font_size: FontSize) -> Self {
-        // Detect tmux, and if positive then take some risky guess for iTerm2 support.
-        let (is_tmux, tmux_proto) = detect_tmux_and_outer_protocol_from_env();
-
-        // Disregard protocol-from-capabilities if some env var says that we could try iTerm2.
-        let iterm2_proto = iterm2_from_env();
-
-        let protocol_type = tmux_proto
-            .or(iterm2_proto)
-            .unwrap_or(ProtocolType::Halfblocks);
-
-        Self {
-            font_size,
-            background_color: None,
-            protocol_type,
-            is_tmux,
+            is_tmux: false,
             capabilities: Vec::new(),
             kitty_alternate_ids: false,
         }
@@ -248,11 +228,11 @@ impl Picker {
         self.font_size
     }
 
-    /// Whether launch-time detection (from `TERM`/`TERM_PROGRAM`) concluded this
-    /// app is running inside tmux.
+    /// Whether the terminal query found this app to be running inside tmux, which answers one of
+    /// the queries itself.
     ///
-    /// This is a best-effort guess, not a guarantee — tmux does not announce
-    /// itself unambiguously in every configuration.
+    /// Always `false` for [Picker::halfblocks], which queries nothing, and for a
+    /// [Picker::from_query_stdio] where the terminal did not answer at all.
     pub fn tmux_detected(&self) -> bool {
         self.is_tmux
     }
@@ -368,55 +348,15 @@ static DEFAULT_PICKER: Picker = Picker {
     kitty_alternate_ids: false,
 };
 
-fn detect_tmux_and_outer_protocol_from_env() -> (bool, Option<ProtocolType>) {
-    // Check if we're inside tmux.
-    if !env::var("TERM").is_ok_and(|term| term.starts_with("tmux"))
-        && !env::var("TERM_PROGRAM").is_ok_and(|term_program| term_program == "tmux")
-    {
-        return (false, None);
-    }
-
+/// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
+fn enable_tmux_passthrough() {
     let _ = std::process::Command::new("tmux")
         .args(["set", "-p", "allow-passthrough", "on"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .and_then(|mut child| child.wait()); // wait(), for check_device_attrs.
-
-    // Crude guess based on the *existence* of some magic program specific env vars.
-    // Note: kitty is detected via io query (which works through tmux passthrough),
-    // not env vars, since KITTY_WINDOW_ID is often stale in tmux sessions.
-    const OUTER_TERM_HINTS: [(&str, ProtocolType); 2] = [
-        ("ITERM_SESSION_ID", ProtocolType::Iterm2),
-        ("WEZTERM_EXECUTABLE", ProtocolType::Iterm2),
-    ];
-    for (hint, proto) in OUTER_TERM_HINTS {
-        if env::var(hint).is_ok_and(|s| !s.is_empty()) {
-            return (true, Some(proto));
-        }
-    }
-    (true, None)
-}
-
-fn iterm2_from_env() -> Option<ProtocolType> {
-    if env::var("TERM_PROGRAM").is_ok_and(|term_program| {
-        term_program.contains("iTerm")
-            || term_program.contains("WezTerm")
-            || term_program.contains("mintty")
-            || term_program.contains("vscode")
-            || term_program.contains("Tabby")
-            || term_program.contains("Hyper")
-            || term_program.contains("rio")
-            || term_program.contains("Bobcat")
-            || term_program.contains("WarpTerminal")
-    }) {
-        return Some(ProtocolType::Iterm2);
-    }
-    if env::var("LC_TERMINAL").is_ok_and(|lc_term| lc_term.contains("iTerm")) {
-        return Some(ProtocolType::Iterm2);
-    }
-    None
+        .and_then(|mut child| child.wait()); // wait(), for the option to be set before the query.
 }
 
 #[cfg(not(windows))]
@@ -501,46 +441,102 @@ fn font_size_fallback() -> Option<FontSize> {
     Some(FontSize::new(x / cols, y / rows))
 }
 
+/// The blacklist, plus the protocols that are known to be broken in the terminal that answered
+/// XTVERSION. Inside tmux this is the name of the terminal underneath, if the query got through.
+fn blacklisted_by_terminal(
+    responses: &[Response],
+    blacklist_protocols: &[ProtocolType],
+) -> Vec<ProtocolType> {
+    let mut blacklist_protocols = blacklist_protocols.to_vec();
+    for response in responses {
+        if let Response::XtVersion(name) = response {
+            if name.starts_with("Konsole ") {
+                // Konsole erases every image to the right of the cells cleared before drawing
+                // an image (`Screen::clearImage` does not check the end column), so only some
+                // images survive, with both iTerm2 and Sixel.
+                // TODO: open issue, MR, track it and remove blacklist once released.
+                blacklist_protocols.push(ProtocolType::Sixel);
+                blacklist_protocols.push(ProtocolType::Iterm2);
+            }
+            // These terminals do implement Kitty, but not the unicode-placeholders part.
+            if name.starts_with("WezTerm ")
+                || name.starts_with("Konsole ")
+                || name.starts_with("contour ")
+            {
+                blacklist_protocols.push(ProtocolType::Kitty);
+            }
+        }
+    }
+    blacklist_protocols
+}
+
 fn interpret_parser_responses(
     responses: Vec<Response>,
+    blacklist_protocols: &[ProtocolType],
 ) -> Result<(Option<ProtocolType>, Option<FontSize>, Vec<Capability>)> {
     if responses.is_empty() {
         return Err(Errors::NoCap);
     }
 
-    let mut capabilities = Vec::new();
+    let blacklist_protocols = &blacklisted_by_terminal(&responses, blacklist_protocols);
 
     let mut proto = None;
     let mut font_size = None;
-
     let mut cursor_position_reports = vec![];
-    for response in &responses {
+    let mut iterm2_font_size = None;
+    let mut capabilities = Vec::new();
+
+    for response in responses {
         if let Some(capability) = match response {
             Response::Kitty => {
-                proto = Some(ProtocolType::Kitty);
+                if !blacklist_protocols.contains(&ProtocolType::Kitty) {
+                    // The query is also blacklisted, so this blacklist check is actually redundant.
+                    proto = Some(ProtocolType::Kitty);
+                }
                 Some(Capability::Kitty)
             }
             Response::Sixel => {
-                if proto.is_none() {
-                    // Only if kitty is not supported.
+                if proto.is_none() && !blacklist_protocols.contains(&ProtocolType::Sixel) {
+                    // Only if kitty is not supported and not blacklisted.
                     proto = Some(ProtocolType::Sixel);
                 }
                 Some(Capability::Sixel)
             }
+            Response::ITerm2CellSize(width, height, scale) => {
+                if proto != Some(ProtocolType::Kitty)
+                    && !blacklist_protocols.contains(&ProtocolType::Iterm2)
+                {
+                    proto = Some(ProtocolType::Iterm2);
+                    // Store this to settle the font pixel size specifically for the iTerm2 terminal only.
+                    iterm2_font_size = Some((width, height, scale));
+                }
+                Some(Capability::Iterm2CellSize(width, height, scale))
+            }
+            Response::ITerm2 => {
+                // Only bobcat replies with this under DA1, and it does not send ReportCellSize,
+                // like other terminals that do support iTerm2 images, so we must use this as signal
+                // for iTerm2 protocol support just for bobcat.
+                if proto != Some(ProtocolType::Kitty)
+                    && !blacklist_protocols.contains(&ProtocolType::Iterm2)
+                {
+                    proto = Some(ProtocolType::Iterm2);
+                }
+                None
+            }
+            Response::Tmux => Some(Capability::Tmux),
+            Response::XtVersion(_) => None,
             Response::RectangularOps => Some(Capability::RectangularOps),
             Response::KittyCompression => Some(Capability::KittyCompression),
             Response::KittySharedMemory => Some(Capability::KittySharedMemory),
-            Response::CellSize(cell_size) => {
-                if let Some((w, h)) = cell_size {
-                    font_size = Some((*w, *h).into());
-                }
-                Some(Capability::CellSize(*cell_size))
+            Response::CellSize(width, height) => {
+                font_size = Some(FontSize { width, height });
+                Some(Capability::CellSize(width, height))
             }
             Response::CursorPositionReport(x, y) => {
                 cursor_position_reports.push((x, y));
                 None
             }
-            Response::Background(r, g, b) => Some(Capability::Background(*r, *g, *b)),
+            Response::Background(r, g, b) => Some(Capability::Background(r, g, b)),
             Response::Status => None,
         } {
             capabilities.push(capability);
@@ -563,21 +559,63 @@ fn interpret_parser_responses(
         // query.
         //
         // The row part can be ignored.
-        if *x2 == x1 + 2 && *x3 == x2 + 2 {
+        if x2 == x1 + 2 && x3 == x2 + 2 {
             capabilities.push(Capability::TextSizingProtocol);
         }
     }
 
+    if let Some((width_p, height_p, scale)) = iterm2_font_size {
+        // We must settle the font size *only* in iTerm2 terminal, because iTerm2 either does not
+        // reply [16t font size, or replies but instead values in pixel units as specified, it replies in point size units rounded to integer.
+        //
+        // The latter is useless, except that we know it also replies to ReportCellSize with the
+        // precise point size (and scale), so we can use this as a signal.
+        //
+        // All other terminals reply to [16t in pixel units, so they must not be matched here.
+        if font_size.is_none()
+            && let Some(scale) = scale
+        {
+            // Old iTerm2: No [16t, but has ReportCellSize with a scale.
+            // Use ReportCellSize, calculate pixels from points with scale.
+            font_size = fontsize_from_points(width_p, height_p, scale);
+        } else if let Some(FontSize { width, height }) = font_size
+            && scale == Some(2.0)
+            && width_p.round() as u16 == width
+            && height_p.round() as u16 == height
+        {
+            // Newer iTerm2: scale is 2.0 and [16t is ReportCellSize rounded to integers.
+            // Use ReportCellSize.
+            if let Some(device_font_size) = fontsize_from_points(width_p, height_p, 2.0) {
+                font_size = Some(device_font_size);
+            }
+        }
+    }
     Ok((proto, font_size, capabilities))
+}
+
+/// Convert a cell size in points to device pixels, rounding down so that images never overflow
+/// the cell. `None` if either side is not a usable size: zero, negative, NaN, or overflowing.
+fn fontsize_from_points(width_p: f64, height_p: f64, scale: f64) -> Option<FontSize> {
+    // `as u16` saturates: negative and NaN become 0, too large and infinite become `u16::MAX`.
+    let to_pixels = |points: f64| match (points * scale).floor() as u16 {
+        0 | u16::MAX => None,
+        pixels => Some(pixels),
+    };
+    Some(FontSize {
+        width: to_pixels(width_p)?,
+        height: to_pixels(height_p)?,
+    })
 }
 
 fn query_with_timeout(
     is_tmux: bool,
-    mut options: QueryStdioOptions,
+    options: &QueryStdioOptions,
 ) -> Result<(Option<ProtocolType>, Option<FontSize>, Vec<Capability>)> {
     // Send several control sequences at once:
     // `_Gi=...`: Kitty graphics support.
     // `[c`: Capabilities including sixels.
+    // `[>c`: Only to detect tmux, which answers it itself. See `from_query_stdio_with_options`.
+    // `[>q`: XTVERSION, to avoid Kitty in WezTerm and Konsole. See `blacklisted_by_terminal`.
     // `[16t`: Cell-size (perhaps we should also do `[14t`).
     // `[1337n`: iTerm2 (some terminals implement the protocol but sadly not this custom CSI)
     // `[5n`: Device Status Report, implemented by all terminals, ensure that there is some
@@ -586,8 +624,8 @@ fn query_with_timeout(
 
     #[cfg(not(windows))]
     {
-        let stdio = options.stdio.take();
-        let (stdin, stdout) = stdio
+        let (stdin, stdout) = options
+            .stdio
             .as_ref()
             .map(|(stdin, stdout)| (stdin.as_fd(), stdout.as_fd()))
             .unwrap_or_else(|| (rustix::stdio::stdin(), rustix::stdio::stdout()));
@@ -599,7 +637,7 @@ fn query_with_timeout(
             .and_then(|_| poll_and_parse(stdin, timeout_ms));
 
         disable_raw_mode()?;
-        interpret_parser_responses(responses?)
+        interpret_parser_responses(responses?, &options.blacklist_protocols)
     }
     #[cfg(windows)]
     {
@@ -614,7 +652,7 @@ fn query_with_timeout(
             .and_then(|_| poll_and_parse(timeout_ms));
 
         disable_raw_mode()?;
-        interpret_parser_responses(responses?)
+        interpret_parser_responses(responses?, &options.blacklist_protocols)
     }
 }
 
@@ -794,7 +832,7 @@ mod tests {
         // Parser::query is what actually writes the SHM object with that name.
         let _ = super::cap_parser::Parser::query(
             false,
-            QueryStdioOptions {
+            &QueryStdioOptions {
                 kitty_shared_memory_object: Some(name.clone()),
                 ..Default::default()
             },
@@ -869,10 +907,107 @@ mod tests {
             stdio: stdio(&slave),
             ..Default::default()
         };
-        let result = super::query_with_timeout(false, options);
+        let result = super::query_with_timeout(false, &options);
 
         assert!(matches!(result, Err(Errors::NoStdinResponse)));
         assert!(tcgetattr(&slave).unwrap().local_modes.contains(modes));
+    }
+
+    /// A fake tmux on the other end of a pty: it answers the plain query by itself, as tmux does
+    /// (DA2 and status, nothing else), and only answers the query for the terminal once it comes
+    /// wrapped in tmux's passthrough escape.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_query_repeats_wrapped_inside_tmux() {
+        use rustix::io::{read, write};
+
+        let (master, slave) = pty();
+        let fake_tmux = std::thread::spawn(move || {
+            let mut received = String::new();
+            let mut round = |reply: &str, end: &str| {
+                let mut buf = [0u8; 1024];
+                let mut data = String::new();
+                while !data.ends_with(end) {
+                    let n = read(&master, &mut buf).expect("read the query");
+                    data.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                write(&master, reply.as_bytes()).expect("write the reply");
+                received.push_str(&data);
+                data
+            };
+            let plain = round("\x1b[>84;0;0c\x1bP>|tmux 3.5a\x1b\\\x1b[0n", "\x1b[5n");
+            // The terminal underneath is WezTerm, which has a Kitty reply that must not be used.
+            let wrapped = round(
+                "\x1b_Gi=31;OK\x1b\\\x1b[?62;4c\x1bP>|WezTerm 20240203\x1b\\\x1b[6;20;10t\x1b[0n",
+                "\x1b[5n\x1b\\",
+            );
+            // The master must outlive the query, or the slave reads EIO.
+            (plain, wrapped, master)
+        });
+
+        let options = QueryStdioOptions {
+            timeout_ms: 5000,
+            stdio: stdio(&slave),
+            ..Default::default()
+        };
+        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (plain, wrapped, _master) = fake_tmux.join().unwrap();
+
+        assert!(plain.contains("\x1b[>c"), "{plain:?}");
+        assert!(plain.contains("\x1b[>q"), "{plain:?}");
+        assert!(!plain.contains("\x1bPtmux;"), "{plain:?}");
+        assert!(wrapped.starts_with("\x1bPtmux;"), "{wrapped:?}");
+        assert!(!wrapped.contains("\x1b\x1b[>c"), "{wrapped:?}");
+        assert!(wrapped.contains("\x1b\x1b[>q"), "{wrapped:?}");
+        assert!(picker.tmux_detected());
+        assert!(picker.capabilities().contains(&Capability::Tmux));
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        assert_eq!(
+            (picker.font_size().width, picker.font_size().height),
+            (10, 20)
+        );
+    }
+
+    /// Outside tmux there is one round only, even though DA2 is answered by any terminal.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_query_is_not_repeated_outside_tmux() {
+        use rustix::io::{read, write};
+
+        let (master, slave) = pty();
+        let terminal = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let mut data = String::new();
+            while !data.ends_with("\x1b[5n") {
+                let n = read(&master, &mut buf).expect("read the query");
+                data.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            // DA1 with sixel, DA2 as sent by any terminal, then the rest.
+            write(
+                &master,
+                "\x1b[?62;4c\x1b[>1;4000;44c\x1b[6;20;10t\x1b[0n".as_bytes(),
+            )
+            .expect("write the reply");
+            // The master must outlive the query, or the slave reads EIO.
+            (data, master)
+        });
+
+        let options = QueryStdioOptions {
+            timeout_ms: 5000,
+            stdio: stdio(&slave),
+            ..Default::default()
+        };
+        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (data, _master) = terminal.join().unwrap();
+
+        assert!(!data.contains("\x1bPtmux;"), "{data:?}");
+        assert!(!picker.tmux_detected());
+        assert!(!picker.capabilities().contains(&Capability::Tmux));
+        assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
+        assert_eq!(
+            (picker.font_size().width, picker.font_size().height),
+            (10, 20)
+        );
     }
 
     #[test]
@@ -970,26 +1105,273 @@ mod tests {
 
     #[test]
     fn test_interpret_parser_responses_text_sizing_protocol() {
-        let (_, _, caps) = interpret_parser_responses(vec![
-            // Example response from Kitty.
-            Response::CursorPositionReport(1, 1),
-            Response::CursorPositionReport(3, 1),
-            Response::CursorPositionReport(5, 1),
-        ])
+        let (_, _, caps) = interpret_parser_responses(
+            vec![
+                // Example response from Kitty.
+                Response::CursorPositionReport(1, 1),
+                Response::CursorPositionReport(3, 1),
+                Response::CursorPositionReport(5, 1),
+            ],
+            &[],
+        )
         .unwrap();
         assert!(caps.contains(&Capability::TextSizingProtocol));
     }
 
     #[test]
     fn test_interpret_parser_responses_text_sizing_protocol_incomplete() {
-        let (_, _, caps) = interpret_parser_responses(vec![
-            // Example response from Foot, notably moves 2 columns only on `w=2` query, but not
-            // `s=2`.
-            Response::CursorPositionReport(1, 22),
-            Response::CursorPositionReport(3, 22),
-            Response::CursorPositionReport(4, 22),
-        ])
+        let (_, _, caps) = interpret_parser_responses(
+            vec![
+                // Example response from Foot, notably moves 2 columns only on `w=2` query, but not
+                // `s=2`.
+                Response::CursorPositionReport(1, 22),
+                Response::CursorPositionReport(3, 22),
+                Response::CursorPositionReport(4, 22),
+            ],
+            &[],
+        )
         .unwrap();
         assert!(!caps.contains(&Capability::TextSizingProtocol));
+    }
+
+    fn font_size_of(responses: Vec<Response>) -> (u16, u16) {
+        let (_, font_size, _) = interpret_parser_responses(responses, &[]).unwrap();
+        let font_size = font_size.unwrap();
+        (font_size.width, font_size.height)
+    }
+
+    #[test]
+    fn test_font_size_iterm2_retina_uses_device_pixels() {
+        // `[16t` is in points, `ReportCellSize` has scale 2 and the same points.
+        let size = font_size_of(vec![
+            Response::CellSize(8, 17),
+            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (16, 34));
+    }
+
+    #[test]
+    fn test_font_size_iterm2_retina_fractional_points_floor() {
+        // 8.25pt * 2 = 16.5 device pixels: floor, so that images never overflow the cells.
+        let size = font_size_of(vec![
+            Response::CellSize(8, 18),
+            Response::ITerm2CellSize(8.25, 17.5, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (16, 35));
+    }
+
+    #[test]
+    fn test_font_size_wezterm_keeps_csi_16t() {
+        // WezTerm at 96 dpi: `[16t` is exact device pixels, `ReportCellSize` is lossy (one decimal).
+        let size = font_size_of(vec![
+            Response::CellSize(10, 20),
+            Response::ITerm2CellSize(7.5, 15.0, Some(1.3)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (10, 20));
+    }
+
+    #[test]
+    fn test_font_size_scale_2_csi_16t_not_matching_points_is_kept() {
+        // Any terminal reporting scale 2 with `[16t` in device pixels, i.e. twice the reported
+        // points: WezTerm on a 2x display, or xterm.js once its `[16t` is in device pixels.
+        let size = font_size_of(vec![
+            Response::CellSize(16, 34),
+            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (16, 34));
+    }
+
+    #[test]
+    fn test_font_size_without_scale_keeps_csi_16t() {
+        let size = font_size_of(vec![
+            Response::CellSize(9, 18),
+            Response::ITerm2CellSize(9.0, 18.0, None),
+            Response::Status,
+        ]);
+        assert_eq!(size, (9, 18));
+    }
+
+    fn proto_of(responses: Vec<Response>, blacklist: &[ProtocolType]) -> Option<ProtocolType> {
+        let (proto, _, _) = interpret_parser_responses(responses, blacklist).unwrap();
+        proto
+    }
+
+    #[test]
+    fn test_protocol_iterm2_beats_sixel_in_either_order() {
+        // Bobcat: `4` (sixel) and `1337` (iTerm2 images) in the same DA1 reply.
+        for responses in [
+            vec![Response::Sixel, Response::ITerm2, Response::Status],
+            vec![Response::ITerm2, Response::Sixel, Response::Status],
+        ] {
+            assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
+        }
+    }
+
+    #[test]
+    fn test_protocol_kitty_beats_iterm2_in_either_order() {
+        for responses in [
+            vec![Response::Kitty, Response::ITerm2, Response::Status],
+            vec![Response::ITerm2, Response::Kitty, Response::Status],
+            vec![
+                Response::Kitty,
+                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::Status,
+            ],
+        ] {
+            assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Kitty));
+        }
+    }
+
+    #[test]
+    fn test_protocol_report_cell_size_alone_means_iterm2() {
+        let responses = vec![
+            Response::ITerm2CellSize(8.0, 17.0, Some(1.0)),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
+    }
+
+    #[test]
+    fn test_blacklisted_protocols_are_not_selected() {
+        let (proto, _, caps) = interpret_parser_responses(
+            vec![Response::Kitty, Response::Status],
+            &[ProtocolType::Kitty],
+        )
+        .unwrap();
+        assert_eq!(proto, None);
+        assert!(caps.contains(&Capability::Kitty));
+
+        let (proto, _, caps) = interpret_parser_responses(
+            vec![Response::Sixel, Response::Status],
+            &[ProtocolType::Sixel],
+        )
+        .unwrap();
+        assert_eq!(proto, None);
+        assert!(caps.contains(&Capability::Sixel));
+
+        let responses = vec![
+            Response::ITerm2,
+            Response::ITerm2CellSize(8.0, 17.0, Some(1.0)),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(responses, &[ProtocolType::Iterm2]), None);
+    }
+
+    #[test]
+    fn test_blacklisted_iterm2_does_not_rewrite_font_size() {
+        // Blacklisted iTerm2 is not treated as iTerm2: `[16t` is used as-is, and without it there
+        // is no font size.
+        let (proto, font_size, _) = interpret_parser_responses(
+            vec![
+                Response::CellSize(8, 17),
+                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::Status,
+            ],
+            &[ProtocolType::Iterm2],
+        )
+        .unwrap();
+        assert_eq!(proto, None);
+        let font_size = font_size.unwrap();
+        assert_eq!((font_size.width, font_size.height), (8, 17));
+
+        let (_, font_size, _) = interpret_parser_responses(
+            vec![
+                Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+                Response::Status,
+            ],
+            &[ProtocolType::Iterm2],
+        )
+        .unwrap();
+        assert!(font_size.is_none());
+    }
+
+    #[test]
+    fn test_font_size_old_iterm2_without_csi_16t_uses_report_cell_size() {
+        // iTerm2 before 3.7.5 does not answer `[16t`, only `ReportCellSize`.
+        let size = font_size_of(vec![
+            Response::ITerm2CellSize(8.0, 17.0, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (16, 34));
+    }
+
+    #[test]
+    fn test_font_size_without_csi_16t_and_without_scale_is_unknown() {
+        let (_, font_size, _) = interpret_parser_responses(
+            vec![Response::ITerm2CellSize(8.0, 17.0, None), Response::Status],
+            &[],
+        )
+        .unwrap();
+        assert!(font_size.is_none());
+    }
+
+    #[test]
+    fn test_xtversion_of_wezterm_and_contour_blacklists_kitty() {
+        for name in ["WezTerm 20240203-110809-5046fc22", "contour 0.6.2.8008"] {
+            let responses = vec![
+                Response::Kitty,
+                Response::Sixel,
+                Response::XtVersion(name.to_string()),
+                Response::Status,
+            ];
+            assert_eq!(
+                proto_of(responses, &[]),
+                Some(ProtocolType::Sixel),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_xtversion_of_konsole_blacklists_all_graphics_protocols() {
+        let responses = vec![
+            Response::Kitty,
+            Response::Sixel,
+            Response::CellSize(7, 14),
+            Response::ITerm2CellSize(7.0, 14.0, Some(1.0)),
+            Response::XtVersion("Konsole 24.12.3".to_string()),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(responses, &[]), None);
+    }
+
+    #[test]
+    fn test_xtversion_of_other_terminals_keeps_kitty() {
+        for name in ["kitty(0.35.2)", "ghostty 1.0.0", "tmux 3.5a", "WezTermish"] {
+            let responses = vec![
+                Response::Kitty,
+                Response::Sixel,
+                Response::XtVersion(name.to_string()),
+                Response::Status,
+            ];
+            assert_eq!(
+                proto_of(responses, &[]),
+                Some(ProtocolType::Kitty),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_font_size_iterm2_rounding_boundary() {
+        // 8.5pt: iTerm2 answers `[16t` with `round(8.5) = 9`, and 17.5pt with 18.
+        let size = font_size_of(vec![
+            Response::CellSize(9, 18),
+            Response::ITerm2CellSize(8.5, 17.5, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (17, 35));
+
+        // `[16t` of 8 is not `round(8.5)`, so this is not iTerm2: keep `[16t`.
+        let size = font_size_of(vec![
+            Response::CellSize(8, 18),
+            Response::ITerm2CellSize(8.5, 17.5, Some(2.0)),
+            Response::Status,
+        ]);
+        assert_eq!(size, (8, 18));
     }
 }

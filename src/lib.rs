@@ -8,8 +8,7 @@
 //! **Query the terminal for available graphics protocols**
 //!
 //! Some terminals may implement one or more graphics protocols, such as Sixels, or the iTerm2 or
-//! Kitty graphics protocols. Guess by env vars. If that fails, query the terminal with some
-//! control sequences.
+//! Kitty graphics protocols.
 //! Fallback to "halfblocks" which uses some unicode half-block characters with fore- and
 //! background colors.
 //!
