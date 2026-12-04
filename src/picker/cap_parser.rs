@@ -15,22 +15,51 @@ pub enum ResponseParseState {
     Unknown,
     CSIResponse,
     OSCResponse,
+    DCSResponse,
     KittyResponse,
 }
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Response {
-    Kitty,
+    /// Reply to Primary Device Attributes (DA1, `CSI c`): attribute `4` means sixel is supported.
     Sixel,
+    /// Reply to Primary Device Attributes (DA1, `CSI c`): attribute `28` means rectangular editing
+    /// operations are supported.
     RectangularOps,
-    KittyCompression,
-    KittySharedMemory,
-    CellSize(u16, u16),
-    ITerm2CellSize(f64, f64, Option<f64>),
-    CursorPositionReport(u16, u16),
-    Background(u8, u8, u8),
-    Status,
+    /// Reply to Primary Device Attributes (DA1, `CSI c`): only Bobcat replies with `1337`, meaning
+    /// iTerm2 is supported. Bobcat does not reply to ReportCellSize nor XtVersion.
     ITerm2,
+    /// Reply to the kitty graphics query `APC G i=31,...,a=q` (`\x1b_Gi=31;OK`): kitty graphics
+    /// protocol is supported.
+    Kitty,
+    /// Reply to the kitty graphics query with `o=z` and image id 32: zlib transmission compression
+    /// is supported.
+    KittyCompression,
+    /// Reply to the kitty graphics query with `t=s` and image id 33: POSIX shared memory
+    /// transmission is supported.
+    KittySharedMemory,
+    /// Reply to the window manipulation report of character cell size in pixels (`CSI 16 t`, also
+    /// known as XTWINOPS), `CSI 6 ; height ; width t`. Stored here as (width, height).
+    CellSize(u16, u16),
+    /// Reply to iTerm2's `OSC 1337 ; ReportCellSize` query: (width, height, optional scale factor).
+    /// The size is in points, and the scale converts it to pixels.
+    ITerm2CellSize(f64, f64, Option<f64>),
+    /// Reply to the Cursor Position Report (CPR, `CSI 6 n`) as (column, row), used to detect
+    /// [Text Sizing Protocol] support.
+    ///
+    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol/>
+    CursorPositionReport(u16, u16),
+    /// Reply to the background color query (`OSC 11 ; ?`), scaled to 8 bits per channel.
+    Background(u8, u8, u8),
+    /// Reply to Secondary Device Attributes (DA2, `CSI > c`), which is sent only to detect tmux.
+    /// Tmux answers it itself, with type `84` ("T"), instead of forwarding it to the terminal.
+    Tmux,
+    /// Reply to XTVERSION (`CSI > q`): terminal name and version, e.g.
+    /// `WezTerm 20240203-110809-5046fc22`.
+    XtVersion(String),
+    /// Reply to the Device Status Report (DSR, `CSI 5 n`, answered by `CSI 0 n`). This is the
+    /// last query sent and is understood by all terminals, so it marks the end of the replies.
+    Status,
 }
 
 /// Extra query options
@@ -40,7 +69,7 @@ pub struct QueryStdioOptions {
     /// Query for [Text Sizing Protocol]. The result can be checked by searching for
     /// [crate::picker::Capability::TextSizingProtocol] in [crate::picker::Picker::capabilities].
     ///
-    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol//>
+    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol/>
     pub text_sizing_protocol: bool,
     /// Query the terminal background color. The result will be
     /// [`crate::picker::Capability::Background`], with the RGB value, in the capabilities.
@@ -232,6 +261,17 @@ impl Parser {
         // Device Attributes Report 1. Includes Sixel support, and in some cases iTerm2 support.
         write!(buf, "{escape}[c").unwrap();
 
+        if !is_tmux {
+            // Device Attributes Report 2. Only to find out if we are inside tmux, which answers
+            // this itself (with `>84;0;0`, 84 being "T") instead of forwarding it to the terminal.
+            // The caller then repeats the query wrapped for tmux. We must then not query this again.
+            write!(buf, "{escape}[>c").unwrap();
+        }
+
+        // XTVERSION: terminal name and version. Inside tmux only the wrapped copy of this query
+        // reaches the terminal, tmux answers the plain one itself with its own name.
+        write!(buf, "{escape}[>q").unwrap();
+
         // Font size in pixels
         write!(buf, "{escape}[16t").unwrap();
 
@@ -240,7 +280,8 @@ impl Parser {
         // Signal for iTerm2 protocol support.
         // The font size units of this reply is in points, with an optional scale (display) factor.
         // Ironically, we only need this information to work around iTerm2 *terminal* also wrongly
-        // replying to [16t in point size.
+        // replying to [16t in point size, in some versions.
+        // https://gitlab.com/gnachman/iterm2/-/work_items/13267#note_4407254710
         write!(buf, "{escape}]1337;ReportCellSize{BEL}").unwrap();
 
         if options.terminal_background_color_osc {
@@ -283,6 +324,9 @@ impl Parser {
                         self.sequence = ResponseParseState::KittyResponse;
                     }
 
+                    ("P>", '|') => {
+                        self.sequence = ResponseParseState::DCSResponse;
+                    }
                     ("[", _) => {
                         self.sequence = ResponseParseState::CSIResponse;
                     }
@@ -306,13 +350,23 @@ impl Parser {
                             match cap {
                                 "4" => caps.push(Response::Sixel),
                                 "28" => caps.push(Response::RectangularOps),
-                                // Only bobcat terminal is known to send 1337.
+                                // Only bobcat terminal is known to send 1337, and no other known iTerm2 signal.
                                 "1337" => caps.push(Response::ITerm2),
                                 _ => {}
                             }
                         }
                         self.restart();
                         return caps;
+                    }
+                    'c' if self.data.starts_with("[>") => {
+                        // Device Attributes 2: `>type;version;rom`. Only tmux's type, 84, matters.
+                        let is_tmux = self.data[2..].split(';').next() == Some("84");
+                        self.restart();
+                        return if is_tmux {
+                            vec![Response::Tmux]
+                        } else {
+                            vec![]
+                        };
                     }
                     't' => {
                         let mut cell_size = None;
@@ -353,6 +407,17 @@ impl Parser {
                         self.data.push(next);
                     }
                 };
+            }
+            ResponseParseState::DCSResponse => {
+                self.data.push(next);
+                if let Some(body) = self.data.strip_suffix("\x1b\\") {
+                    // `P>|name version`
+                    let name = body.strip_prefix("P>|").unwrap_or_default().to_owned();
+                    self.restart();
+                    if !name.is_empty() {
+                        return vec![Response::XtVersion(name)];
+                    }
+                }
             }
             ResponseParseState::OSCResponse => {
                 self.data.push(next);
@@ -544,6 +609,66 @@ mod tests {
     fn test_query_asks_for_iterm2_cell_size() {
         let q = Parser::query(false, &QueryStdioOptions::default());
         assert!(q.contains("\x1b]1337;ReportCellSize\x07"), "{q:?}");
+    }
+
+    #[test]
+    fn test_parse_xtversion() {
+        let caps = parse("\x1bP>|WezTerm 20240203-110809\x1b\\\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![
+                Response::XtVersion("WezTerm 20240203-110809".to_string()),
+                Response::Status
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_xtversion_between_other_replies() {
+        let caps = parse("\x1b[6;7;14t\x1bP>|kitty(0.35.2)\x1b\\\x1b[?64;4c\x1b[0n");
+        assert_eq!(
+            caps,
+            vec![
+                Response::CellSize(14, 7),
+                Response::XtVersion("kitty(0.35.2)".to_string()),
+                Response::Sixel,
+                Response::Status
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_empty_xtversion_is_ignored() {
+        assert_eq!(parse("\x1bP>|\x1b\\\x1b[0n"), vec![Response::Status]);
+    }
+
+    #[test]
+    fn test_query_asks_xtversion_inside_and_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(Parser::query(false, &options).contains("\x1b[>q"));
+        assert!(Parser::query(true, &options).contains("\x1b\x1b[>q"));
+    }
+
+    #[test]
+    fn test_parse_da2_from_tmux() {
+        let caps = parse("\x1b[>84;0;0c\x1b[0n");
+        assert_eq!(caps, vec![Response::Tmux, Response::Status]);
+    }
+
+    #[test]
+    fn test_parse_da2_from_other_terminals_is_ignored_and_does_not_swallow_replies() {
+        // Kitty, VTE, xterm.
+        for da2 in ["\x1b[>1;4000;44c", "\x1b[>65;7600;1c", "\x1b[>41;388;0c"] {
+            let caps = parse(&format!("{da2}\x1b[6;7;14t\x1b[0n"));
+            assert_eq!(caps, vec![Response::CellSize(14, 7), Response::Status]);
+        }
+    }
+
+    #[test]
+    fn test_query_asks_da2_only_outside_tmux() {
+        let options = QueryStdioOptions::default();
+        assert!(Parser::query(false, &options).contains("\x1b[>c"));
+        assert!(!Parser::query(true, &options).contains("[>c"));
     }
 
     #[test]
