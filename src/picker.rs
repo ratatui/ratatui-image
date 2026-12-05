@@ -686,10 +686,14 @@ fn poll_stdin(
     timeout_ms: i32,
     charbuf: &mut [u8; STDIN_READ_SIZE],
 ) -> Result<usize> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::read;
+    let timeout = Timespec {
+        tv_sec: (timeout_ms / 1000).into(),
+        tv_nsec: (timeout_ms % 1000 * 1_000_000).into(),
+    };
     let mut pollfds = [PollFd::new(&stdin_fd, PollFlags::IN)];
-    let ready = poll(&mut pollfds, timeout_ms).map_err(|_| Errors::NoStdinResponse)?;
+    let ready = poll(&mut pollfds, Some(&timeout)).map_err(|_| Errors::NoStdinResponse)?;
     if ready == 0 {
         return Err(Errors::NoStdinResponse);
     }
