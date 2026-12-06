@@ -93,8 +93,6 @@ impl App {
             // demo.
             terminal_background_color_osc: true,
             text_sizing_protocol: true,
-            #[cfg(not(windows))]
-            kitty_shared_memory_object: QueryStdioOptions::probe_kitty_smo(),
             ..Default::default()
         })
         .unwrap();

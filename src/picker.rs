@@ -867,6 +867,7 @@ mod tests {
         let options = QueryStdioOptions {
             timeout_ms: 1,
             stdio: stdio(&slave),
+            kitty_shared_memory_object: None,
             ..Default::default()
         };
         let result = super::query_with_timeout(false, options);

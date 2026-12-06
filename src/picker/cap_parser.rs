@@ -67,6 +67,8 @@ pub struct QueryStdioOptions {
     /// Probe POSIX shared memory objects for kitty image transmission instead of inline base64,
     /// and use it if available.
     ///
+    /// On by default, except on Windows, where it has no effect anyway. Set to `None` to opt out.
+    ///
     /// The SHM filename is a 128 bit random number, which fits in 22 Base64 characters.
     /// This is below macos' 31 byte filename limit.
     ///
@@ -111,10 +113,16 @@ pub struct QueryStdioOptions {
 impl QueryStdioOptions {
     /// A fresh name for [`QueryStdioOptions::kitty_shared_memory_object`], in the scheme its
     /// transmits use.
-    #[cfg(not(windows))]
+    ///
+    /// Always returns `None` on Windows, as it would have no effect.
     pub fn probe_kitty_smo() -> Option<String> {
-        let filename = crate::protocol::kitty::generate_shm_name();
-        Some(filename)
+        #[cfg(not(windows))]
+        {
+            let filename = crate::protocol::kitty::generate_shm_name();
+            Some(filename)
+        }
+        #[cfg(windows)]
+        None
     }
     /// Helper for creating the stdin and stdout pair from `/dev/tty`.
     #[cfg(not(windows))]
@@ -136,7 +144,7 @@ impl Default for QueryStdioOptions {
             terminal_background_color_osc: false,
             blacklist_protocols: Vec::new(),
             kitty_compression: false,
-            kitty_shared_memory_object: None,
+            kitty_shared_memory_object: Self::probe_kitty_smo(),
             #[cfg(not(windows))]
             stdio: None,
         }
@@ -170,6 +178,14 @@ impl Parser {
         }
     }
 
+    /// Build the query escape sequences to write to the terminal.
+    ///
+    /// If [`QueryStdioOptions::kitty_shared_memory_object`] is `Some` (the default, except on
+    /// Windows), this also creates a shared memory object with that name, and leaves it behind.
+    ///
+    /// To avoid that, set it to `None`. Otherwise, unlink the object after reading the replies
+    /// (clone the name first, `options` is moved), with `rustix::shm::unlink`.
+    /// [`crate::picker::Picker::from_query_stdio_with_options`] already does this.
     pub fn query(is_tmux: bool, options: QueryStdioOptions) -> String {
         let (start, escape, end) = Parser::tmux_start_escape_end(is_tmux);
 
@@ -459,7 +475,13 @@ mod tests {
     /// ever appear where the probe was sent.
     #[test]
     fn test_query_omits_compression_probe_by_default() {
-        let q = Parser::query(false, QueryStdioOptions::default());
+        let q = Parser::query(
+            false,
+            QueryStdioOptions {
+                kitty_shared_memory_object: None,
+                ..Default::default()
+            },
+        );
         assert!(
             !q.contains("_Gi=32"),
             "the compression probe must be opt-in: {q}"
@@ -475,6 +497,7 @@ mod tests {
             false,
             QueryStdioOptions {
                 kitty_compression: true,
+                kitty_shared_memory_object: None,
                 ..Default::default()
             },
         );
@@ -517,16 +540,11 @@ mod tests {
         );
     }
 
-    /// The shared memory probe is off by default, so
-    /// `Capability::KittySharedMemory` can only ever appear where the probe was
-    /// sent, and no object is created to clean up either.
+    /// The shared memory probe is on by default where the platform supports it (not on Windows).
     #[test]
-    fn test_query_omits_shared_memory_probe_by_default() {
-        let q = Parser::query(false, QueryStdioOptions::default());
-        assert!(
-            !q.contains("_Gi=33"),
-            "the shared memory probe must be opt-in: {q}"
-        );
+    fn test_default_enables_shared_memory_probe_where_supported() {
+        let default = QueryStdioOptions::default().kitty_shared_memory_object;
+        assert_eq!(default.is_some(), cfg!(not(windows)));
     }
 
     /// The shared memory probe is the kitty probe with `t=s`, and its payload is
