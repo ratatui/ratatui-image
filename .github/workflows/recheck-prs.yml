@@ -1,0 +1,36 @@
+name: recheck-prs
+# When master moves, other open PRs may no longer be fast-forwardable.
+# Re-run their `pull-request` workflow (check-fast-forward etc.) so the
+# status reflects the new master.
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    if: ${{ github.repository_owner == 'ratatui' }}
+    permissions:
+      actions: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Re-run pull-request workflow on open PRs
+        run: |
+          # At most 200 PRs are considered.
+          gh pr list --base master --state open --limit 200 \
+            --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"' |
+          while read -r number sha; do
+            run_id=$(gh api \
+              "repos/$GH_REPO/actions/workflows/pull_request.yml/runs?event=pull_request&head_sha=$sha&per_page=1" \
+              --jq '.workflow_runs[0].id // empty' || true)
+            if [ -z "$run_id" ]; then
+              echo "PR #$number: no previous run for $sha, skipping"
+              continue
+            fi
+            echo "PR #$number: re-running run $run_id"
+            gh run rerun "$run_id" || echo "PR #$number: rerun failed (ignored)"
+          done
