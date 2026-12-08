@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.0](https://github.com/ratatui/ratatui-image/compare/v12.0.0...v13.0.0-rc.0) - 2026-12-08
+
+### Added
+
+- `Picker::set_kitty_alternate_ids`: opt-in alternating Kitty IDs, keeps the image visible during replacement on slow connections, at the cost of keeping another image in memory
+- `Serialize` and `Deserialize` for `Picker` and `Capability`, under the existing `serde` feature
+
+### Fixed
+
+- iTerm2: scale the cell size to device pixels on Retina
+- Restore the terminal if stdio query times out
+
+### Changed
+
+- **Breaking:** env vars are not used for guessing the protocol nor tmux anymore: iTerm2, tmux and the terminal name (XTVERSION) are now detected by queries
+- **Breaking:** rewrite `picker::cap_parser`, only affects code using it directly instead of `Picker`
+- **Breaking:** removed the deprecated `Picker::from_fontsize`
+- **Breaking:** `Capability::CellSize` no longer holds an `Option` wrapper, and `Capability`, `Errors` have new variants
+- **Breaking:** `Kitty::new` and `StatefulKitty::new` take `KittyOptions`
+- Enable the Kitty SMO probe by default
+
+### Other
+
+- Upgrade to rand 0.10, rustix 1.1, thiserror 2
+- Bump rust toolchain to 1.100.0, unify across nix, ci, and rust files
+
 ## [12.0.0](https://github.com/ratatui/ratatui-image/compare/v11.1.0...v12.0.0) - 2026-12-04
 
 ### Added
