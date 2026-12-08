@@ -74,6 +74,10 @@ required-features = ["crossterm", "tokio"]
 name = "sliced"
 required-features = ["crossterm"]
 
+[[example]]
+name = "kitty_delete"
+required-features = ["crossterm"]
+
 [build-dependencies]
 pkg-config = { version = "0.3", optional = true }
 

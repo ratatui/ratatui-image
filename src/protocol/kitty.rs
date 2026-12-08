@@ -56,6 +56,7 @@ struct KittyProtoState {
     transmitted: Arc<AtomicBool>,
     transmit_str: Option<String>,
     id: (u32, Color, u16), // Full ID, ID as fg color, ID extra part for diacritic
+    options: KittyOptions,
 }
 
 impl KittyProtoState {
@@ -78,15 +79,16 @@ impl KittyProtoState {
         // here, rather than once per path.
         let img_rgba8 = img.to_rgba8();
         let transmit_str = transmit_or_shm(&img_rgba8, size, id, options)?;
-        let mut state = Self::placeholder(id);
+        let mut state = Self::placeholder(id, options);
         state.transmit_str = Some(transmit_str);
         Ok(state)
     }
 
-    fn placeholder(id: u32) -> KittyProtoState {
+    fn placeholder(id: u32, options: KittyOptions) -> KittyProtoState {
         let [id_extra, id_r, id_g, id_b] = id.to_be_bytes();
         KittyProtoState {
             id: (id, Color::Rgb(id_r, id_g, id_b), u16::from(id_extra)),
+            options,
             ..Default::default()
         }
     }
@@ -102,12 +104,28 @@ impl KittyProtoState {
         }
     }
 
-    fn next(
-        &self,
-        img: DynamicImage,
-        size: Size,
-        options: KittyOptions,
-    ) -> Result<KittyProtoState> {
+    /// See [`Kitty::delete_sequence`].
+    fn delete_sequence(&self) -> Option<String> {
+        // Nothing was encoded yet, so there is nothing in the terminal.
+        self.transmit_str.as_ref()?;
+
+        let (start, escape, end) = tmux_start_escape_end(self.options.is_tmux);
+        let id = self.id.0;
+        let mut seq = String::new();
+        // `d=I` deletes the image and frees its data (lowercase would keep the data). With
+        // alternating IDs the other one may still hold the previous image. Deleting an ID that
+        // holds nothing is a no-op, and `q=2` suppresses any reply.
+        let ids = [Some(id), self.options.alternate_ids.then_some(id ^ 1)];
+        for id in ids.into_iter().flatten() {
+            seq.push_str(start);
+            write!(seq, "{escape}_Gq=2,a=d,d=I,i={id}{escape}\\").unwrap();
+            seq.push_str(end);
+        }
+        Some(seq)
+    }
+
+    fn next(&self, img: DynamicImage, size: Size) -> Result<KittyProtoState> {
+        let options = self.options;
         let transmitted = self.transmit_str.is_some() && self.transmitted.load(Ordering::SeqCst);
         // A retransmit deletes the image already using that ID. If asked to, upload to the
         // other ID, and only switch back after this state's transmit was returned by `render()`.
@@ -132,6 +150,101 @@ impl Kitty {
     pub fn new(image: DynamicImage, size: Size, id: u32, options: KittyOptions) -> Result<Self> {
         let proto_state = KittyProtoState::new(&image, size, id, options)?;
         Ok(Self { proto_state, size })
+    }
+
+    /// The escape sequence that deletes this image from the terminal, freeing its data.
+    ///
+    /// Kitty keeps a transmitted image, and the memory it takes, until it is deleted or evicted
+    /// by the terminal. Removing the placeholder cells from the screen does not do that. Write
+    /// the sequence to the terminal when the image is no longer needed: when the app exits, or
+    /// earlier, when the image will not be shown again. It is wrapped for tmux if
+    /// [`KittyOptions::is_tmux`] is set.
+    ///
+    /// Cells already drawn are not removed, they just stop showing the image. Do not render
+    /// this image again afterwards, it would show nothing.
+    ///
+    /// Returns `None` if there is nothing to delete.
+    ///
+    /// # Writing it to the terminal
+    ///
+    /// Either write it directly through the ratatui backend, between two `draw` calls, or, if
+    /// that is not reachable from where the image is dropped, put it into a cell of the next
+    /// frame.
+    ///
+    /// ## Directly, for example on exit
+    ///
+    /// The sequence is a plain `String`, so the app does not have to keep the image alive until
+    /// it can be written. Take the sequence when the image is discarded, and write it later.
+    ///
+    /// ```no_run
+    /// # use std::io::Write;
+    /// # use ratatui::{Terminal, backend::Backend};
+    /// # use ratatui_image::protocol::Protocol;
+    /// # fn example<B: Backend + Write>(
+    /// #     terminal: &mut Terminal<B>,
+    /// #     protocol: Protocol,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let mut pending_deletes: Vec<String> = Vec::new();
+    ///
+    /// // The image is not needed anymore, for example the user closed the preview, and re-opening
+    /// // it would create another new image.
+    /// if let Protocol::Kitty(kitty) = &protocol {
+    ///     pending_deletes.extend(kitty.delete_sequence());
+    /// }
+    /// drop(protocol); // Just to make it clear that we don't need to hold onto it.
+    ///
+    /// // ... later, for example when the app exits ...
+    /// for seq in pending_deletes {
+    ///     terminal.backend_mut().write_all(seq.as_bytes())?;
+    /// }
+    /// Write::flush(terminal.backend_mut())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ## Into the next frame
+    ///
+    /// When the code that notices that an image is gone only has a [`Buffer`] (for example in a
+    /// [`ThreadProtocol`](crate::thread::ThreadProtocol) setup), the sequence can be put into the
+    /// symbol of one cell. Ratatui writes the cell when it differs from the previous frame, which
+    /// it does as the symbol contains the sequence. The cell must keep its display width, else
+    /// ratatui would count the sequence's characters as part of it, which is what
+    /// [`ForcedWidth`](ratatui::buffer::CellDiffOption::ForcedWidth) is for. Pick a cell that is
+    /// not overwritten later in the same frame, and that is not
+    /// [`Skip`](ratatui::buffer::CellDiffOption::Skip), as ratatui never writes those.
+    ///
+    /// ```
+    /// # use std::num::NonZeroU16;
+    /// # use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
+    /// # use ratatui_image::protocol::Protocol;
+    /// # fn example(buf: &mut Buffer, protocol: Protocol) {
+    /// if let Protocol::Kitty(kitty) = &protocol {
+    ///     if let Some(seq) = kitty.delete_sequence() {
+    ///         // Pick any cell, for example the first one.
+    ///         if let Some(cell) = buf.cell_mut(buf.area.as_position()) {
+    ///             // Append the deletion sequence, and force the width the cell had before
+    ///             // (an existing `ForcedWidth` is kept, otherwise it is the symbol's width).
+    ///             let width = NonZeroU16::new(cell.cell_width()).unwrap_or(NonZeroU16::MIN);
+    ///             cell.set_symbol(&format!("{}{seq}", cell.symbol()))
+    ///                 .set_diff_option(CellDiffOption::ForcedWidth(width));
+    ///         }
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    ///
+    /// ## Advanced: custom widget
+    ///
+    /// These two ways can be extended, as shown in the `kitty_delete` example:
+    ///
+    /// - A guard type around the image, whose `Drop` takes
+    ///   [`delete_sequence`](Self::delete_sequence) and queues it, so that deleting does not
+    ///   depend on every code path remembering to do it.
+    /// - Writing the queued sequences from one place: either the main loop, directly to the
+    ///   backend, or a custom widget rendered every frame, that puts them into a cell it owns,
+    ///   instead of a cell picked from the buffer by whatever code happens to drop the image.
+    pub fn delete_sequence(&self) -> Option<String> {
+        self.proto_state.delete_sequence()
     }
 
     /// Only for SlicedImage
@@ -167,16 +280,26 @@ impl ProtocolTrait for Kitty {
 pub struct StatefulKitty {
     size: Size,
     proto_state: KittyProtoState,
-    options: KittyOptions,
 }
 
 impl StatefulKitty {
     pub fn new(id: u32, options: KittyOptions) -> StatefulKitty {
         StatefulKitty {
             size: Size::default(),
-            proto_state: KittyProtoState::placeholder(id),
-            options,
+            proto_state: KittyProtoState::placeholder(id, options),
         }
+    }
+
+    /// The escape sequence that deletes this image from the terminal, freeing its data.
+    ///
+    /// See [`Kitty::delete_sequence`] for what that means, when and how to write it. Get the
+    /// [`StatefulKitty`] from [`StatefulProtocol::protocol_type`](crate::protocol::StatefulProtocol::protocol_type).
+    /// Differences here:
+    /// - With [`KittyOptions::alternate_ids`] it deletes both IDs.
+    /// - The image can be rendered again after a new `resize_encode`.
+    /// - Returns `None` until the first `resize_encode`.
+    pub fn delete_sequence(&self) -> Option<String> {
+        self.proto_state.delete_sequence()
     }
 }
 
@@ -195,7 +318,7 @@ impl ProtocolTrait for StatefulKitty {
 
 impl StatefulProtocolTrait for StatefulKitty {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        self.proto_state = self.proto_state.next(img, size, self.options)?;
+        self.proto_state = self.proto_state.next(img, size)?;
         self.size = size;
         Ok(())
     }
@@ -840,6 +963,50 @@ mod tests {
             "cell {x},{y} is not a placeholder"
         );
         chars.collect()
+    }
+
+    fn encoded_kitty(id: u32, options: KittyOptions) -> super::Kitty {
+        let img = image::DynamicImage::new_rgba8(4, 4);
+        super::Kitty::new(img, Size::new(1, 1), id, options).unwrap()
+    }
+
+    #[test]
+    fn delete_sequence_deletes_image_and_frees_data() {
+        let kitty = encoded_kitty(7, KittyOptions::default());
+        assert_eq!(
+            kitty.delete_sequence().as_deref(),
+            Some("\x1b_Gq=2,a=d,d=I,i=7\x1b\\")
+        );
+    }
+
+    #[test]
+    fn delete_sequence_covers_both_alternate_ids() {
+        let opts = KittyOptions {
+            alternate_ids: true,
+            ..Default::default()
+        };
+        let kitty = encoded_kitty(6, opts);
+        assert_eq!(
+            kitty.delete_sequence().as_deref(),
+            Some("\x1b_Gq=2,a=d,d=I,i=6\x1b\\\x1b_Gq=2,a=d,d=I,i=7\x1b\\")
+        );
+    }
+
+    #[test]
+    fn delete_sequence_is_wrapped_for_tmux() {
+        let opts = KittyOptions {
+            is_tmux: true,
+            ..Default::default()
+        };
+        let seq = encoded_kitty(7, opts).delete_sequence().unwrap();
+        assert!(seq.starts_with("\x1bPtmux;"));
+        assert!(seq.ends_with("\x1b\\"));
+    }
+
+    #[test]
+    fn delete_sequence_is_none_before_encoding() {
+        let stateful = super::StatefulKitty::new(7, KittyOptions::default());
+        assert_eq!(stateful.delete_sequence(), None);
     }
 
     /// Only the first cell of a row states a position; the rest inherit the
