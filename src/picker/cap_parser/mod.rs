@@ -42,11 +42,6 @@ pub enum Response {
         height: f64,
         scale: Option<f64>,
     },
-    /// Reply to the Cursor Position Report (CPR, `CSI 6 n`), used to detect [Text Sizing Protocol]
-    /// support.
-    ///
-    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol/>
-    CursorPositionReport { column: u16, row: u16 },
     /// Reply to the background color query (`OSC 11 ; ?`), scaled to 8 bits per channel.
     Background { r: u8, g: u8, b: u8 },
     /// Reply to Secondary Device Attributes (DA2, `CSI > c`), which is sent only to detect tmux.
@@ -58,6 +53,10 @@ pub enum Response {
     /// Reply to the Device Status Report (DSR, `CSI 5 n`, answered by `CSI 0 n`). This is the
     /// last query sent and is understood by all terminals, so it marks the end of the replies.
     Status,
+    /// A complete CSI, OSC, DCS or APC sequence that is not a reply to a query of this crate,
+    /// as received, from the `ESC` to the terminator. For example, the replies to
+    /// [`QueryStdioOptions::extra_queries`].
+    Unhandled(Vec<u8>),
 }
 
 /// Tmux escaping needs some special start and end wrapper sequence, and double escapes.

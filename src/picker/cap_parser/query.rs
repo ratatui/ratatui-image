@@ -10,11 +10,23 @@ use crate::picker::{ProtocolType, STDIN_READ_TIMEOUT_MILLIS};
 pub struct QueryStdioOptions {
     /// Timeout for the stdio query in milliseconds.
     pub timeout_ms: i32,
-    /// Query for [Text Sizing Protocol]. The result can be checked by searching for
-    /// [crate::picker::Capability::TextSizingProtocol] in [crate::picker::Picker::capabilities].
+    /// Extra queries, as escape sequences, sent between the other built-in queries and the final
+    /// "status" query (DSR, "CSI 5 n").
     ///
-    /// [Text Sizing Protocol] <https://sw.kovidgoyal.net/kitty/text-sizing-protocol/>
-    pub text_sizing_protocol: bool,
+    /// Any replies that are not recognized as one of the built-in ones, are returned as raw bytes
+    /// in [`super::Response::Unhandled`], in the order received. Parsing stops after receiving the
+    /// final status reply (DSR "CSI 0 n").
+    ///
+    /// Note that this could also include any other unrelated input from the terminal, although
+    /// this should normally not be a problem. Matching this input to the queries is up to the
+    /// caller.
+    ///
+    /// [`crate::picker::Picker`] maps this to [`crate::picker::Capability::Unhandled`]. Picker may
+    /// send all queries twice if the response to the first contains [`super::Response::Tmux`]. In
+    /// that case, tmux answers some of the queries itself (DA2, XTVERSION...) and drops the rest.
+    /// Picker also drops everything and queries again, but with passthrough escaping, including
+    /// `extra_queries`.
+    pub extra_queries: Vec<String>,
     /// Query the terminal background color. The result will be
     /// [`crate::picker::Capability::Background`], with the RGB value, in the capabilities.
     ///
@@ -115,7 +127,7 @@ impl Default for QueryStdioOptions {
     fn default() -> Self {
         Self {
             timeout_ms: STDIN_READ_TIMEOUT_MILLIS,
-            text_sizing_protocol: false,
+            extra_queries: Vec::new(),
             terminal_background_color_osc: false,
             blacklist_protocols: Vec::new(),
             kitty_compression: false,
@@ -207,19 +219,8 @@ pub fn query(is_tmux: bool, options: &QueryStdioOptions) -> String {
         write!(buf, "{escape}]11;?{BEL}").unwrap();
     }
 
-    if options.text_sizing_protocol {
-        // Send CPR (Cursor Position Report) and Text Sizing Protocol commands.
-        // https://sw.kovidgoyal.net/kitty/text-sizing-protocol/#detecting-if-the-terminal-supports-this-protocol
-        // We need to write a CPR, a resized space, and CPR again, to see if it moved the cursor
-        // correctly with extra width.
-        // Do it again for the scaling part of the protocol.
-        // See [Picker::interpret_parser_responses] for how the responses are interpreted - it
-        // differs slightly from the spec!
-        write!(
-            buf,
-            "{escape}[6n{escape}]66;w=2; {BEL}{escape}[6n{escape}]66;s=2; {BEL}{escape}[6n"
-        )
-        .unwrap();
+    for extra in &options.extra_queries {
+        buf.push_str(&extra.replace('\x1b', escape));
     }
 
     // End with Device Status Report, implemented by all terminals, ensure that there is some
@@ -253,6 +254,16 @@ mod tests {
         let options = QueryStdioOptions::default();
         assert!(query(false, &options).contains("\x1b[>c"));
         assert!(!query(true, &options).contains("[>c"));
+    }
+
+    #[test]
+    fn test_query_extra_queries_come_last_and_are_escaped_for_tmux() {
+        let options = QueryStdioOptions {
+            extra_queries: vec!["\x1b[?u".into()],
+            ..Default::default()
+        };
+        assert!(query(false, &options).ends_with("\x1b[?u\x1b[5n"));
+        assert!(query(true, &options).ends_with("\x1b\x1b[?u\x1b\x1b[5n\x1b\\"));
     }
 
     #[test]

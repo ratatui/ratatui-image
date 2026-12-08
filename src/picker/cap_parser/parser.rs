@@ -5,7 +5,8 @@ use super::Response;
 ///
 /// Feed it the raw bytes read from the terminal, one at a time, with [`Parser::push`]. It is a
 /// small state machine in the style of the ECMA-48 / DEC ANSI parser, and recognizes exactly the
-/// replies this crate asks for. Everything else is skipped without being buffered.
+/// replies this crate asks for. Any other complete CSI, OSC, DCS or APC sequence is returned as is
+/// in [`Response::Unhandled`].
 ///
 /// Two families of sequences are handled differently, because that's how the protocol is built:
 ///
@@ -65,12 +66,12 @@ impl Parser {
             },
             State::Str(s) => match b {
                 ESC_BYTE => self.state = State::StrEsc(s),
-                BEL_BYTE if s.intro() == Intro::Osc => return self.end_string(s),
+                BEL_BYTE if s.intro() == Intro::Osc => return self.end_string(s, &[BEL_BYTE]),
                 _ => self.string_byte(s, b),
             },
             State::StrEsc(s) => {
                 if b == b'\\' {
-                    return self.end_string(s);
+                    return self.end_string(s, &[ESC_BYTE, b'\\']);
                 }
                 // Not ST: the string was cut off, and this byte follows a new ESC.
                 self.begin(State::Escape);
@@ -138,19 +139,12 @@ impl Parser {
                     _ => vec![],
                 }
             }
-            // Cursor Position Report: `row;column`. Reported as (column, row).
-            (b'R', p) => {
-                let mut fields = p.split(';');
-                let (Some(row), Some(col), None) = (fields.next(), fields.next(), fields.next())
-                else {
-                    return vec![];
-                };
-                match (row.parse::<u16>(), col.parse::<u16>()) {
-                    (Ok(row), Ok(col)) => vec![Response::CursorPositionReport { column: col, row }],
-                    _ => vec![],
-                }
+            _ => {
+                let mut raw = vec![ESC_BYTE, b'['];
+                raw.extend_from_slice(&self.buf);
+                raw.push(final_byte);
+                vec![Response::Unhandled(raw)]
             }
-            _ => vec![],
         }
     }
 
@@ -158,6 +152,11 @@ impl Parser {
     fn string_byte(&mut self, s: StrState, b: u8) {
         match s {
             StrState::Skip(_) => {}
+            StrState::Unhandled(intro) => {
+                if !self.collect(b) {
+                    self.begin(State::Str(StrState::Skip(intro)));
+                }
+            }
             StrState::Body(reply) => {
                 // A reply that doesn't fit is dropped, except free text, where a prefix is still
                 // useful: keep what fits and ignore the rest up to the terminator.
@@ -169,22 +168,24 @@ impl Parser {
         }
     }
 
+    /// The header is not one of ours: keep the whole string to return it as is.
+    fn unhandled(&mut self, intro: Intro, b: u8) {
+        self.buf.push(b);
+        self.state = State::Str(StrState::Unhandled(intro));
+    }
+
     /// Recognize which reply a string is from its first bytes.
     fn header_byte(&mut self, intro: Intro, b: u8) {
-        let skip = State::Str(StrState::Skip(intro));
         match intro {
             // `OSC <number> ;`
             Intro::Osc => match b {
                 b'0'..=b'9' if self.buf.len() < MAX_HEADER => self.buf.push(b),
-                b';' => {
-                    let next = match &self.buf[..] {
-                        b"11" => StrState::Body(Reply::Background),
-                        b"1337" => StrState::Body(Reply::Iterm2CellSize),
-                        _ => StrState::Skip(intro),
-                    };
-                    self.begin(State::Str(next));
-                }
-                _ => self.begin(skip),
+                b';' => match &self.buf[..] {
+                    b"11" => self.begin(State::Str(StrState::Body(Reply::Background))),
+                    b"1337" => self.begin(State::Str(StrState::Body(Reply::Iterm2CellSize))),
+                    _ => self.unhandled(intro, b),
+                },
+                _ => self.unhandled(intro, b),
             },
             // `DCS > |`
             Intro::Dcs => {
@@ -193,7 +194,7 @@ impl Parser {
                 if self.buf == XTVERSION {
                     self.begin(State::Str(StrState::Body(Reply::XtVersion)));
                 } else if !XTVERSION.starts_with(&self.buf) {
-                    self.begin(skip);
+                    self.state = State::Str(StrState::Unhandled(intro));
                 }
             }
             // `APC G i=<id> ;`
@@ -203,21 +204,27 @@ impl Parser {
                         b"Gi=31" => StrState::Body(Reply::Kitty(KittyProbe::Graphics)),
                         b"Gi=32" => StrState::Body(Reply::Kitty(KittyProbe::Compression)),
                         b"Gi=33" => StrState::Body(Reply::Kitty(KittyProbe::SharedMemory)),
-                        _ => StrState::Skip(intro),
+                        _ => return self.unhandled(intro, b),
                     };
                     self.begin(State::Str(next));
                 }
                 _ if self.buf.len() < MAX_HEADER => self.buf.push(b),
-                _ => self.begin(skip),
+                _ => self.unhandled(intro, b),
             },
         }
     }
 
     /// The terminator of a string arrived: parse its payload, if it was a reply we asked for.
-    fn end_string(&mut self, s: StrState) -> Vec<Response> {
+    fn end_string(&mut self, s: StrState, terminator: &[u8]) -> Vec<Response> {
         let responses = match s {
             StrState::Body(reply) => self.parse_body(reply),
-            StrState::Header(_) | StrState::Skip(_) => vec![],
+            StrState::Header(intro) | StrState::Unhandled(intro) => {
+                let mut raw = intro.introducer().to_vec();
+                raw.extend_from_slice(&self.buf);
+                raw.extend_from_slice(terminator);
+                vec![Response::Unhandled(raw)]
+            }
+            StrState::Skip(_) => vec![],
         };
         self.begin(State::Ground);
         responses
@@ -277,7 +284,9 @@ enum StrState {
     Header(Intro),
     /// The reply is one we asked for: collecting its payload.
     Body(Reply),
-    /// Not a reply we care about: ignore until the terminator.
+    /// Not a reply we recognize: collecting the whole string, to return it as is.
+    Unhandled(Intro),
+    /// Too long to keep: ignore until the terminator.
     Skip(Intro),
 }
 
@@ -322,10 +331,20 @@ impl Reply {
     }
 }
 
+impl Intro {
+    fn introducer(self) -> &'static [u8] {
+        match self {
+            Intro::Osc => b"\x1b]",
+            Intro::Dcs => b"\x1bP",
+            Intro::Apc => b"\x1b_",
+        }
+    }
+}
+
 impl StrState {
     fn intro(self) -> Intro {
         match self {
-            StrState::Header(intro) | StrState::Skip(intro) => intro,
+            StrState::Header(intro) | StrState::Unhandled(intro) | StrState::Skip(intro) => intro,
             StrState::Body(reply) => reply.intro(),
         }
     }
@@ -392,9 +411,9 @@ mod tests {
                     width: 14,
                     height: 7
                 },
-                Response::CursorPositionReport { column: 6, row: 6 },
-                Response::CursorPositionReport { column: 7, row: 7 },
-                Response::CursorPositionReport { column: 6, row: 6 },
+                Response::Unhandled(b"\x1b[6;6R".to_vec()),
+                Response::Unhandled(b"\x1b[7;7R".to_vec()),
+                Response::Unhandled(b"\x1b[6;6R".to_vec()),
                 Response::Status,
             ],
         );
@@ -718,31 +737,57 @@ mod tests {
         }
     }
 
+    fn unhandled(raw: &str) -> Response {
+        Response::Unhandled(raw.as_bytes().to_vec())
+    }
+
     #[test]
     fn test_parse_other_osc_is_not_background() {
         // OSC 10 is the foreground color.
         assert_eq!(
             parse("\x1b]10;rgb:ffff/ffff/ffff\x07\x1b[0n"),
-            vec![Response::Status]
+            vec![
+                unhandled("\x1b]10;rgb:ffff/ffff/ffff\x07"),
+                Response::Status
+            ]
         );
     }
 
     #[test]
-    fn test_parse_unknown_strings_are_skipped() {
-        assert_eq!(
-            parse("\x1bP1$r0m\x1b\\\x1b]52;c;aGVsbG8=\x07\x1b_Gi=99;OK\x1b\\\x1b[0n"),
-            vec![Response::Status]
-        );
+    fn test_parse_unknown_sequences_are_unhandled() {
+        let sequences = [
+            "\x1bP1$r0m\x1b\\",
+            "\x1b]52;c;aGVsbG8=\x07",
+            "\x1b]52;c;aGVsbG8=\x1b\\",
+            "\x1b_Gi=99;OK\x1b\\",
+            "\x1b[?2026;2$y",
+            "\x1b[1;3R",
+        ];
+        let mut expected: Vec<_> = sequences.iter().map(|s| unhandled(s)).collect();
+        expected.push(Response::Status);
+        assert_eq!(parse(&format!("{}\x1b[0n", sequences.concat())), expected);
+    }
+
+    #[test]
+    fn test_parse_unhandled_too_long_is_dropped() {
+        let long = format!("\x1b]52;c;{}\x07\x1b[0n", "A".repeat(super::MAX_BUF));
+        assert_eq!(parse(&long), vec![Response::Status]);
     }
 
     #[test]
     fn test_parse_kitty_other_id_and_garbage() {
-        assert_eq!(parse("\x1b_Gi=34;OK\x1b\\\x1b[0n"), vec![Response::Status]);
+        assert_eq!(
+            parse("\x1b_Gi=34;OK\x1b\\\x1b[0n"),
+            vec![unhandled("\x1b_Gi=34;OK\x1b\\"), Response::Status]
+        );
         assert_eq!(
             parse("\x1b_Gi=31;OKAY\x1b\\\x1b[0n"),
             vec![Response::Status]
         );
-        assert_eq!(parse("\x1b_Gi=31\x1b\\\x1b[0n"), vec![Response::Status]);
+        assert_eq!(
+            parse("\x1b_Gi=31\x1b\\\x1b[0n"),
+            vec![unhandled("\x1b_Gi=31\x1b\\"), Response::Status]
+        );
     }
 
     #[test]

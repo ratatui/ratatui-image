@@ -60,8 +60,6 @@ pub enum Capability {
     CellSize(u16, u16),
     /// iTerm2 font size in points with scale
     Iterm2CellSize(f64, f64, Option<f64>),
-    /// Reports supporting text sizing protocol.
-    TextSizingProtocol,
     /// The terminal queries are answered by tmux, so they have been repeated wrapped in tmux's
     /// passthrough escape.
     Tmux,
@@ -74,6 +72,10 @@ pub enum Capability {
     /// using kitty graphics in WezTerm, Konsole and contour, and not using sixel or iTerm2 images
     /// in Konsole.
     XtVersion(String),
+    /// A reply that was not recognized as a response to the built-in queries, as received. See
+    /// [`cap_parser::QueryStdioOptions::extra_queries`] on how to make custom queries and get the
+    /// responses here.
+    Unhandled(Vec<u8>),
 }
 
 const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
@@ -497,7 +499,6 @@ fn interpret_parser_responses(
 
     let mut proto = None;
     let mut font_size = None;
-    let mut cursor_position_reports = vec![];
     let mut iterm2_font_size = None;
     let mut capabilities = Vec::new();
 
@@ -551,35 +552,11 @@ fn interpret_parser_responses(
                 font_size = Some(FontSize { width, height });
                 Some(Capability::CellSize(width, height))
             }
-            Response::CursorPositionReport { column, row } => {
-                cursor_position_reports.push((column, row));
-                None
-            }
+            Response::Unhandled(raw) => Some(Capability::Unhandled(raw)),
             Response::Background { r, g, b } => Some(Capability::Background(r, g, b)),
             Response::Status => None,
         } {
             capabilities.push(capability);
-        }
-    }
-
-    if let [(x1, _y1), (x2, _y2), (x3, _y3)] = cursor_position_reports[..] {
-        // Test if the cursor advanced exactly two columns (instead of one) on both the width and
-        // scaling queries of the protocol.
-        // The documentation is a bit ambiguous, as it only says the cursor positions "need to be
-        // different from each other".
-        // However from my testing on Kitty and other terminals that do not support the feature,
-        // the cursor always advances at least one column since it is printing a space, so the CPRs
-        // will always be different from each other (unless we would move the cursor to a known
-        // position or something like that - and this also begs the question of needing to do this
-        // anyway, for the edge case of the cursor being at the very end of a line).
-        // My interpretation is that the cursor should advance 2 columns, instead of one, with both
-        // queries, and only then can we interpret it as supported.
-        // The Foot terminal notably reports a 2 column movement but fortunately only for the `w=2`
-        // query.
-        //
-        // The row part can be ignored.
-        if x2 == x1 + 2 && x3 == x2 + 2 {
-            capabilities.push(Capability::TextSizingProtocol);
         }
     }
 
@@ -638,7 +615,7 @@ fn query_with_timeout(
     // `[16t`: Cell-size in pixels (perhaps we should also do `[14t`).
     // `]1337;ReportCellSize`: iTerm2 support, and its cell size in points with scale.
     // `]11;?`: Optionally, the background color.
-    // `[6n` with `]66`: Optionally, the text sizing protocol.
+    // `extra_queries`.
     // `[5n`: Device Status Report, implemented by all terminals, ensure that there is some
     // response and we don't hang reading forever.
     let timeout_ms = options.timeout_ms;
@@ -1127,37 +1104,6 @@ mod tests {
             ..Default::default()
         };
         let _ = Picker::from_query_stdio_with_options(options);
-    }
-
-    #[test]
-    fn test_interpret_parser_responses_text_sizing_protocol() {
-        let (_, _, caps) = interpret_parser_responses(
-            vec![
-                // Example response from Kitty.
-                Response::CursorPositionReport { column: 1, row: 1 },
-                Response::CursorPositionReport { column: 3, row: 1 },
-                Response::CursorPositionReport { column: 5, row: 1 },
-            ],
-            &[],
-        )
-        .unwrap();
-        assert!(caps.contains(&Capability::TextSizingProtocol));
-    }
-
-    #[test]
-    fn test_interpret_parser_responses_text_sizing_protocol_incomplete() {
-        let (_, _, caps) = interpret_parser_responses(
-            vec![
-                // Example response from Foot, notably moves 2 columns only on `w=2` query, but not
-                // `s=2`.
-                Response::CursorPositionReport { column: 1, row: 22 },
-                Response::CursorPositionReport { column: 3, row: 22 },
-                Response::CursorPositionReport { column: 4, row: 22 },
-            ],
-            &[],
-        )
-        .unwrap();
-        assert!(!caps.contains(&Capability::TextSizingProtocol));
     }
 
     fn font_size_of(responses: Vec<Response>) -> (u16, u16) {

@@ -92,7 +92,6 @@ impl App {
             // Query everything so that this is tested in demo and CI, but it's not used in the
             // demo.
             terminal_background_color_osc: true,
-            text_sizing_protocol: true,
             ..Default::default()
         })
         .unwrap();
