@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.1](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.0...v13.0.0-rc.1) - 2026-12-10
+
+### Added
+
+- [**breaking**] extra_queries, return unrecognized replies as Unhandled
+
 ## [13.0.0-rc.0](https://github.com/ratatui/ratatui-image/compare/v12.0.0...v13.0.0-rc.0) - 2026-12-08
 
 ### Added
