@@ -25,7 +25,7 @@ use ratatui::{
 };
 use ratatui_image::{
     Image, Resize, StatefulImage,
-    picker::{Picker, cap_parser::QueryStdioOptions},
+    picker::{Capability, Picker, cap_parser::QueryStdioOptions},
     protocol::{Protocol, StatefulProtocol},
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
@@ -60,6 +60,7 @@ struct App {
     image_source_path: PathBuf,
 
     picker: Picker,
+    caps: Vec<Capability>,
     image_source: DynamicImage,
     image_static: Protocol,
     image_fit_state: StatefulProtocol,
@@ -88,7 +89,7 @@ impl App {
         };
         let image_source = image::ImageReader::open(image).unwrap().decode().unwrap();
 
-        let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
+        let (picker, caps) = Picker::from_query_stdio_with_options(QueryStdioOptions {
             // Query everything so that this is tested in demo and CI, but it's not used in the
             // demo.
             terminal_background_color_osc: true,
@@ -140,6 +141,7 @@ impl App {
             show_images: ShowImages::All,
             split_percent: 70,
             picker,
+            caps,
             image_source,
             image_source_path: image.into(),
 
@@ -424,7 +426,7 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
                 Span::from(": toggle animation"),
             ]),
             Line::from(vec![Span::from("Caps").green(), Span::from(":")]),
-            Line::from(vec![Span::from(format!("{:?}", app.picker.capabilities()))]),
+            Line::from(vec![Span::from(format!("{:?}", app.caps))]),
         ]),
         area,
     );

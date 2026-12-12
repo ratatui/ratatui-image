@@ -80,6 +80,21 @@ pub enum Capability {
 
 const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 
+/// Creates image protocols that fit the terminal.
+///
+/// Build one with [Picker::from_query_stdio], which asks the terminal what it supports and how
+/// large a cell is, then call [Picker::new_protocol] or [Picker::new_resize_protocol].
+///
+/// # Configuration
+///
+/// Settings that depend on what the terminal supports are requested up front, with
+/// [QueryStdioOptions] passed to [Picker::from_query_stdio_with_options]. For example, kitty's
+/// compression and shared memory transmission. They only take effect if the terminal confirms
+/// them.
+///
+/// Settings that work on any terminal are setters on the [Picker], and can be changed at any
+/// time: [Picker::set_protocol_type], [Picker::set_background_color] and
+/// [Picker::set_kitty_alternate_ids].
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Picker {
@@ -88,9 +103,20 @@ pub struct Picker {
     #[cfg_attr(feature = "serde", serde(with = "rgba"))]
     background_color: Option<Rgba<u8>>,
     pub(crate) is_tmux: bool,
-    capabilities: Vec<Capability>,
     #[cfg_attr(feature = "serde", serde(default))]
-    kitty_alternate_ids: bool,
+    kitty_config: KittyConfig,
+}
+
+/// Kitty settings of a [Picker], the basis for the [KittyOptions] of each new image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Deserialize, Serialize), serde(default))]
+struct KittyConfig {
+    /// Detected by query, see [KittyOptions::compress].
+    compress: bool,
+    /// Detected by query, see [KittyOptions::shared_memory].
+    shared_memory: bool,
+    /// Set by the user, see [KittyOptions::alternate_ids].
+    alternate_ids: bool,
 }
 
 /// Serde-friendly protocol-type enum for [Picker].
@@ -138,14 +164,18 @@ impl Picker {
     ///
     pub fn from_query_stdio() -> Result<Self> {
         Picker::from_query_stdio_with_options(QueryStdioOptions::default())
+            .map(|(picker, _)| picker)
     }
 
     /// Like [Picker::from_query_stdio], but with extra options.
     ///
-    /// See [QueryStdioOptions] for documentation the exact options. Generally,
+    /// See [QueryStdioOptions] for documentation of the exact options.
     ///
-    /// The specific results of some of the options can be inspected on [Picker::capabilities].
-    pub fn from_query_stdio_with_options(options: QueryStdioOptions) -> Result<Self> {
+    /// Returns the [Capability]s that the terminal reported along with the [Picker], including
+    /// the replies to [QueryStdioOptions::extra_queries].
+    pub fn from_query_stdio_with_options(
+        options: QueryStdioOptions,
+    ) -> Result<(Self, Vec<Capability>)> {
         // Kitty SMO drop guard, unlinks the SMO file if not cleared by terminal.
         #[cfg(not(windows))]
         let _kitty_smo_drop_guard = options
@@ -178,33 +208,44 @@ impl Picker {
                 // (env vars like KITTY_WINDOW_ID can be stale in tmux sessions).
                 let protocol_type = capability_proto.unwrap_or(ProtocolType::Halfblocks);
 
-                Ok(Self {
+                let kitty_config = KittyConfig {
+                    compress: caps.contains(&Capability::KittyCompression),
+                    shared_memory: caps.contains(&Capability::KittySharedMemory),
+                    alternate_ids: false,
+                };
+                let picker = Self {
                     font_size,
                     background_color: None,
                     protocol_type,
                     is_tmux,
-                    capabilities: caps,
-                    kitty_alternate_ids: false,
-                })
+                    kitty_config,
+                };
+                Ok((picker, caps))
             }
             // The terminal did not answer the query, or it was not possible to get a font-size in
             // pixels.
             // There is no way to get the font-size from ioctl / tcgetattr with enough reliability.
             // Without font-size, we cannot proceed with any graphics protocol, except ASCII art.
-            Ok((_, None, _)) | Err(Errors::NoCap | Errors::NoStdinResponse) => {
-                let mut picker = DEFAULT_PICKER.clone();
-                picker.is_tmux = is_tmux;
-                // We can only allow ioctl tcgetwinsize for font-size for halfblocks, where it
-                // doesn't matter if it's not precise. The font-size is only used to infer an
-                // approximate mapping of pixels to ASCII art.
-                #[cfg(not(windows))]
-                if let Some(ioctl_fontsize) = font_size_fallback() {
-                    picker.font_size = ioctl_fontsize;
-                }
-                Ok(picker)
+            Ok((_, None, caps)) => Ok((Self::fallback(is_tmux), caps)),
+            Err(Errors::NoCap | Errors::NoStdinResponse) => {
+                Ok((Self::fallback(is_tmux), Vec::new()))
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Halfblocks picker for when the font-size could not be queried.
+    fn fallback(is_tmux: bool) -> Self {
+        let mut picker = DEFAULT_PICKER.clone();
+        picker.is_tmux = is_tmux;
+        // We can only allow ioctl tcgetwinsize for font-size for halfblocks, where it
+        // doesn't matter if it's not precise. The font-size is only used to infer an
+        // approximate mapping of pixels to ASCII art.
+        #[cfg(not(windows))]
+        if let Some(ioctl_fontsize) = font_size_fallback() {
+            picker.font_size = ioctl_fontsize;
+        }
+        picker
     }
 
     /// Create a picker that is guaranteed to only work with Halfblocks.
@@ -226,8 +267,7 @@ impl Picker {
             background_color: None,
             protocol_type: ProtocolType::Halfblocks,
             is_tmux: false,
-            capabilities: Vec::new(),
-            kitty_alternate_ids: false,
+            kitty_config: KittyConfig::default(),
         }
     }
 
@@ -263,6 +303,10 @@ impl Picker {
     /// Kitty only: transmit a replacement image under a different ID than the displayed one.
     /// Off by default.
     ///
+    /// Unlike [`QueryStdioOptions::kitty_compression`] and
+    /// [`QueryStdioOptions::kitty_shared_memory_object`], this needs no support from the terminal,
+    /// so it can be set at any time.
+    ///
     /// When not using [`QueryStdioOptions::kitty_shared_memory_object`], and over a slow link, when
     /// an image is resized / re-encoded, the previous image may briefly disappear while the new
     /// image is being transmitted in base64 chunks.
@@ -272,27 +316,26 @@ impl Picker {
     ///
     /// Only images created after this call are affected.
     pub fn set_kitty_alternate_ids(&mut self, alternate_ids: bool) {
-        self.kitty_alternate_ids = alternate_ids;
+        self.kitty_config.alternate_ids = alternate_ids;
     }
 
     /// A random kitty ID. Alternating IDs flip the lowest bit, so then 1 would become 0, which is
     /// invalid.
     fn kitty_id(&self) -> u32 {
-        random::<u32>().max(if self.kitty_alternate_ids { 2 } else { 1 })
+        random::<u32>().max(if self.kitty_config.alternate_ids {
+            2
+        } else {
+            1
+        })
     }
 
     fn kitty_options(&self) -> KittyOptions {
         KittyOptions {
             is_tmux: self.is_tmux,
-            compress: self.capabilities.contains(&Capability::KittyCompression),
-            shared_memory: self.capabilities.contains(&Capability::KittySharedMemory),
-            alternate_ids: self.kitty_alternate_ids,
+            compress: self.kitty_config.compress,
+            shared_memory: self.kitty_config.shared_memory,
+            alternate_ids: self.kitty_config.alternate_ids,
         }
-    }
-
-    /// Returns the capabilities detected by [Picker::from_query_stdio].
-    pub fn capabilities(&self) -> &Vec<Capability> {
-        &self.capabilities
     }
 
     /// Returns a new protocol.
@@ -362,8 +405,11 @@ static DEFAULT_PICKER: Picker = Picker {
     background_color: None,
     protocol_type: ProtocolType::Halfblocks,
     is_tmux: false,
-    capabilities: Vec::new(),
-    kitty_alternate_ids: false,
+    kitty_config: KittyConfig {
+        compress: false,
+        shared_memory: false,
+        alternate_ids: false,
+    },
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -813,7 +859,7 @@ mod tests {
 
     use crate::{
         FontSize,
-        picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions},
+        picker::{Capability, KittyConfig, Picker, ProtocolType, cap_parser::QueryStdioOptions},
     };
 
     use super::{cap_parser::Response, interpret_parser_responses};
@@ -953,7 +999,7 @@ mod tests {
             stdio: stdio(&slave),
             ..Default::default()
         };
-        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (picker, caps) = Picker::from_query_stdio_with_options(options).unwrap();
         let (plain, wrapped, _master) = fake_tmux.join().unwrap();
 
         assert!(plain.contains("\x1b[>c"), "{plain:?}");
@@ -963,7 +1009,7 @@ mod tests {
         assert!(!wrapped.contains("\x1b\x1b[>c"), "{wrapped:?}");
         assert!(wrapped.contains("\x1b\x1b[>q"), "{wrapped:?}");
         assert!(picker.tmux_detected());
-        assert!(picker.capabilities().contains(&Capability::Tmux));
+        assert!(caps.contains(&Capability::Tmux));
         assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
         assert_eq!(
             (picker.font_size().width, picker.font_size().height),
@@ -1000,12 +1046,12 @@ mod tests {
             stdio: stdio(&slave),
             ..Default::default()
         };
-        let picker = Picker::from_query_stdio_with_options(options).unwrap();
+        let (picker, caps) = Picker::from_query_stdio_with_options(options).unwrap();
         let (data, _master) = terminal.join().unwrap();
 
         assert!(!data.contains("\x1bPtmux;"), "{data:?}");
         assert!(!picker.tmux_detected());
-        assert!(!picker.capabilities().contains(&Capability::Tmux));
+        assert!(!caps.contains(&Capability::Tmux));
         assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
         assert_eq!(
             (picker.font_size().width, picker.font_size().height),
@@ -1038,7 +1084,8 @@ mod tests {
             }
         );
 
-        picker.capabilities = vec![Capability::KittyCompression, Capability::KittySharedMemory];
+        picker.kitty_config.compress = true;
+        picker.kitty_config.shared_memory = true;
         picker.set_kitty_alternate_ids(true);
         assert_eq!(
             picker.kitty_options(),
@@ -1050,7 +1097,7 @@ mod tests {
             }
         );
 
-        picker.capabilities = vec![Capability::KittySharedMemory];
+        picker.kitty_config.compress = false;
         picker.set_kitty_alternate_ids(false);
         assert_eq!(
             picker.kitty_options(),
@@ -1065,14 +1112,14 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn test_serde_picker_without_kitty_alternate_ids_still_loads() {
+    fn test_serde_picker_without_kitty_config_still_loads() {
         let mut picker = Picker::halfblocks();
         picker.set_kitty_alternate_ids(true);
         let mut json = serde_json::to_value(&picker).unwrap();
-        assert_eq!(json["kitty_alternate_ids"], true);
+        assert_eq!(json["kitty_config"]["alternate_ids"], true);
 
         // A picker serialized before the field existed.
-        json.as_object_mut().unwrap().remove("kitty_alternate_ids");
+        json.as_object_mut().unwrap().remove("kitty_config");
         let loaded: Picker = serde_json::from_value(json).unwrap();
         assert!(!loaded.kitty_options().alternate_ids);
     }
@@ -1084,8 +1131,7 @@ mod tests {
             protocol_type: ProtocolType::Kitty,
             background_color: None,
             is_tmux: true,
-            capabilities: Vec::new(),
-            kitty_alternate_ids: false,
+            kitty_config: KittyConfig::default(),
         };
         assert!(picker.tmux_detected());
 

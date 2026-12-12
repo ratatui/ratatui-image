@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let image = image.decode()?;
     eprintln!(", size: {:?}", image.dimensions());
 
-    let picker = Picker::from_query_stdio_with_options(QueryStdioOptions {
+    let (picker, _) = Picker::from_query_stdio_with_options(QueryStdioOptions {
         #[cfg(not(windows))]
         stdio: QueryStdioOptions::stdio_dev_tty().ok(),
         ..Default::default()
