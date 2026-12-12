@@ -80,6 +80,21 @@ pub enum Capability {
 
 const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 
+/// Creates image protocols that fit the terminal.
+///
+/// Build one with [Picker::from_query_stdio], which asks the terminal what it supports and how
+/// large a cell is, then call [Picker::new_protocol] or [Picker::new_resize_protocol].
+///
+/// # Configuration
+///
+/// Settings that depend on what the terminal supports are requested up front, with
+/// [QueryStdioOptions] passed to [Picker::from_query_stdio_with_options]. For example, kitty's
+/// compression and shared memory transmission. They only take effect if the terminal confirms
+/// them.
+///
+/// Settings that work on any terminal are setters on the [Picker], and can be changed at any
+/// time: [Picker::set_protocol_type], [Picker::set_background_color] and
+/// [Picker::set_kitty_alternate_ids].
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Picker {
@@ -287,6 +302,10 @@ impl Picker {
 
     /// Kitty only: transmit a replacement image under a different ID than the displayed one.
     /// Off by default.
+    ///
+    /// Unlike [`QueryStdioOptions::kitty_compression`] and
+    /// [`QueryStdioOptions::kitty_shared_memory_object`], this needs no support from the terminal,
+    /// so it can be set at any time.
     ///
     /// When not using [`QueryStdioOptions::kitty_shared_memory_object`], and over a slow link, when
     /// an image is resized / re-encoded, the previous image may briefly disappear while the new

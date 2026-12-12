@@ -6,7 +6,13 @@ use std::os::fd::OwnedFd;
 use super::tmux_start_escape_end;
 use crate::picker::{ProtocolType, STDIN_READ_TIMEOUT_MILLIS};
 
-/// Extra query options
+/// Options for [`crate::picker::Picker::from_query_stdio_with_options`]: what to ask the terminal,
+/// and how.
+///
+/// Features that depend on terminal support are requested here. They only take effect if the
+/// terminal confirms them, and the confirmation is among the returned
+/// [`crate::picker::Capability`]s. Settings that work on any terminal are setters on
+/// [`crate::picker::Picker`].
 pub struct QueryStdioOptions {
     /// Timeout for the stdio query in milliseconds.
     pub timeout_ms: i32,
@@ -40,7 +46,8 @@ pub struct QueryStdioOptions {
     /// Blacklist protocols from the detection query. Currently only [ProtocolType::Kitty] has any
     /// effect on the query, the rest must be done when interpreting the responses.
     pub blacklist_protocols: Vec<ProtocolType>,
-    /// Probe for, and use, kitty's `o=z` zlib transmission compression.
+    /// Probe for, and use, kitty's `o=z` zlib transmission compression, if the terminal confirms
+    /// it with [`crate::picker::Capability::KittyCompression`].
     ///
     /// **Off by default, and you probably want it off.** It optimises for
     /// bandwidth at the cost of render latency: every transmit is deflated
@@ -51,7 +58,8 @@ pub struct QueryStdioOptions {
     /// colour, UI, pixel art).
     pub kitty_compression: bool,
     /// Probe POSIX shared memory objects for kitty image transmission instead of inline base64,
-    /// and use it if available.
+    /// and use it if the terminal confirms it with
+    /// [`crate::picker::Capability::KittySharedMemory`].
     ///
     /// On by default, except on Windows, where it has no effect anyway. Set to `None` to opt out.
     ///
