@@ -63,7 +63,10 @@ pub enum Capability {
     /// The terminal queries are answered by tmux, so they have been repeated wrapped in tmux's
     /// passthrough escape.
     Tmux,
-    /// Reports a background color.
+    /// Reports the terminal's default background color.
+    ///
+    /// Only present when [`cap_parser::QueryStdioOptions::terminal_background_color_osc`] is set.
+    /// See there for how to use it with [`Picker::set_background_color`].
     Background(u8, u8, u8),
     /// The terminal's name and version, from XTVERSION, like
     /// `WezTerm 20240203-110809-5046fc22`.
@@ -155,6 +158,8 @@ impl Picker {
     /// Sends several queries as escape sequences to stdout, reads back the terminal's reply from
     /// stdin. Common input reading like `ratatui::event::read()` (or e.g. crossterm's) also reads
     /// from stdin, so those get garbage input events and prevent [Picker] from parsing the reply.
+    ///
+    /// Use [Picker::from_query_stdio_with_options] to also get the detected [Capability]s.
     ///
     /// # Example
     /// ```rust
