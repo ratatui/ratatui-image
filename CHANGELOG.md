@@ -4,12 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `Picker::to_halfblocks`: a copy of the picker that uses halfblocks, with the detected font size
+
 ### Fixed
 
 - Blacklist Kitty in iTerm2 again, now by its XTVERSION reply. It answers the Kitty query but has no unicode placeholders, and the env-var check that excluded it was removed with the env-var guessing
 
 ### Changed
 
+- **Breaking:** removed `Picker::set_protocol_type` and `ProtocolType::next`. The protocol is the one that was detected, and there is no replacement for forcing a different one. Use `QueryStdioOptions::blacklist_protocols` to exclude protocols the terminal wrongly reports, or `Picker::to_halfblocks` for a halfblocks fallback. If a terminal supports a protocol but isn't detected, please open an issue
 - **Breaking:** `Picker::set_background_color` takes `Option<(u8, u8, u8)>`, an opaque color, to match `Capability::Background`
 - **Breaking:** `Picker::from_query_stdio_with_options` returns `(Picker, Vec<Capability>)` and `Picker::capabilities()` is removed. `Picker::from_query_stdio` is unchanged
 - **Breaking:** serialized `Picker` has a `kitty_config` object (`compress`, `shared_memory`, `alternate_ids`) instead of `capabilities` and `kitty_alternate_ids`

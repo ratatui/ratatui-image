@@ -64,17 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     match key.code {
-                        KeyCode::Char(c) => match c {
-                            'q' => break,
-                            ' ' => {
-                                app.picker
-                                    .set_protocol_type(app.picker.protocol_type().next());
-                                app.image_state =
-                                    app.picker.new_resize_protocol(app.image_source.clone());
-                            }
-                            _ => {}
-                        },
-                        KeyCode::Esc => break,
+                        KeyCode::Char('q') | KeyCode::Esc => break,
                         _ => {}
                     }
                 }
