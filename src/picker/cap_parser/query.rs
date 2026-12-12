@@ -33,15 +33,40 @@ pub struct QueryStdioOptions {
     /// Picker also drops everything and queries again, but with passthrough escaping, including
     /// `extra_queries`.
     pub extra_queries: Vec<String>,
-    /// Query the terminal background color. The result will be
+    /// Query the terminal's default background color. The result will be
     /// [`crate::picker::Capability::Background`], with the RGB value, in the capabilities.
     ///
-    /// For example, sixels have binary transparency which can make PNG images with an alpha
-    /// channel look quite bad. If the protocol is [`ProtocolType::Sixel`], and a
-    /// [`crate::picker::Capability::Background`] has been found, then it is possible to overlay
-    /// the [`image::RgbaImage`] over a flat rectangle with the background color before passing it
-    /// to [`crate::picker::Picker`]. This gives the effect of the alpha channel without an actual
-    /// alpha channel.
+    /// Nothing is applied automatically. The color can be passed on to
+    /// [`crate::picker::Picker::set_background_color`], which uses it for the padding around
+    /// resized images with any protocol, and which also fixes sixels: they only have binary
+    /// transparency, which makes PNG images with an alpha channel look quite bad.
+    ///
+    /// Whether the terminal's default background is the right color is up to the application,
+    /// which may draw any background around the image, or have a transparent terminal.
+    ///
+    /// This example only sets it for sixels, because other protocols have real transparency, which
+    /// the color replaces with an opaque fill.
+    ///
+    /// ```no_run
+    /// use ratatui_image::picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (mut picker, capabilities) = Picker::from_query_stdio_with_options(QueryStdioOptions {
+    ///     terminal_background_color_osc: true,
+    ///     ..Default::default()
+    /// })?;
+    ///
+    /// // Assuming that the app draws the images directly on the terminal's background.
+    /// if picker.protocol_type() == ProtocolType::Sixel {
+    ///     for capability in &capabilities {
+    ///         if let Capability::Background(r, g, b) = *capability {
+    ///             picker.set_background_color(Some((r, g, b)));
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub terminal_background_color_osc: bool,
     /// Blacklist protocols from the detection query. Currently only [ProtocolType::Kitty] has any
     /// effect on the query, the rest must be done when interpreting the responses.

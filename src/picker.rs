@@ -295,9 +295,20 @@ impl Picker {
         self.is_tmux
     }
 
-    /// Change the default background color (transparent black).
-    pub fn set_background_color<T: Into<Rgba<u8>>>(&mut self, background_color: Option<T>) {
-        self.background_color = background_color.map(Into::into);
+    /// Set the background color, as an opaque RGB color. `None` is the default, transparent black.
+    ///
+    /// With any protocol, this is the fill for the padding around an image that is resized to fit
+    /// an area. Images from [Picker::new_resize_protocol] are also composited onto it, which
+    /// replaces their transparency with the color.
+    ///
+    /// For sixels, this also fixes the look of images with an alpha channel, since sixels only have
+    /// binary transparency. The image has to be composited onto the color that it is displayed on.
+    ///
+    /// What color that is depends on the application, which may draw any background around the
+    /// image. [`QueryStdioOptions::terminal_background_color_osc`] queries the terminal's own
+    /// default background, and has an example.
+    pub fn set_background_color(&mut self, background_color: Option<(u8, u8, u8)>) {
+        self.background_color = background_color.map(|(r, g, b)| Rgba([r, g, b, 255]));
     }
 
     /// Kitty only: transmit a replacement image under a different ID than the displayed one.

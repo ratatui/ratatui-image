@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Breaking:** `Picker::set_background_color` takes `Option<(u8, u8, u8)>`, an opaque color, to match `Capability::Background`
 - **Breaking:** `Picker::from_query_stdio_with_options` returns `(Picker, Vec<Capability>)` and `Picker::capabilities()` is removed. `Picker::from_query_stdio` is unchanged
 - **Breaking:** serialized `Picker` has a `kitty_config` object (`compress`, `shared_memory`, `alternate_ids`) instead of `capabilities` and `kitty_alternate_ids`
 
