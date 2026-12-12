@@ -68,8 +68,21 @@ pub struct QueryStdioOptions {
     /// # }
     /// ```
     pub terminal_background_color_osc: bool,
-    /// Blacklist protocols from the detection query. Currently only [ProtocolType::Kitty] has any
-    /// effect on the query, the rest must be done when interpreting the responses.
+    /// Protocols that must not be selected, even if the terminal supports them.
+    ///
+    /// Among the supported protocols that are not listed here, the
+    /// [`crate::picker::Picker`] has a built-in order of priority: [ProtocolType::Kitty],
+    /// [ProtocolType::Iterm2], [ProtocolType::Sixel], and [ProtocolType::Halfblocks] if none is
+    /// supported. So this can only exclude protocols, it cannot make a lower priority protocol win
+    /// without listing the higher ones too.
+    ///
+    /// Blacklisting [ProtocolType::Kitty] also skips its queries: graphics support,
+    /// [`QueryStdioOptions::kitty_compression`] and
+    /// [`QueryStdioOptions::kitty_shared_memory_object`]. The other protocols are only left out
+    /// when interpreting the replies.
+    ///
+    /// Protocols that are known to be broken in some terminals, according to XTVERSION, are
+    /// left out in addition to this list.
     pub blacklist_protocols: Vec<ProtocolType>,
     /// Probe for, and use, kitty's `o=z` zlib transmission compression, if the terminal confirms
     /// it with [`crate::picker::Capability::KittyCompression`].
