@@ -397,7 +397,6 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
                 app.picker.font_size().width,
                 app.picker.font_size().height
             )),
-            Line::from(format!("Protocol: {:?}", app.picker.protocol_type())),
             Line::from("Key bindings:"),
             Line::from(vec![
                 Span::from("H").green(),
@@ -409,6 +408,10 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
             Line::from(vec![
                 Span::from("t").green(),
                 Span::from(format!(": toggle ({:?})", app.show_images)),
+            ]),
+            Line::from(vec![
+                Span::from("i").green(),
+                Span::from(format!(": protocol ({:?})", app.picker.protocol_type())),
             ]),
             Line::from(vec![
                 Span::from("h").green(),
