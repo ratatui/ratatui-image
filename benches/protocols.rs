@@ -6,10 +6,29 @@ use ratatui::{
     widgets::StatefulWidget as _,
 };
 use ratatui_image::{
-    Resize, ResizeEncodeRender, StatefulImage,
-    picker::{Picker, ProtocolType},
+    FontSize, Resize, ResizeEncodeRender, StatefulImage,
+    picker::ProtocolType,
+    protocol::{
+        StatefulProtocol, StatefulProtocolType,
+        halfblocks::Halfblocks,
+        iterm2::Iterm2,
+        kitty::{KittyOptions, StatefulKitty},
+        sixel::Sixel,
+    },
 };
 use std::hint::black_box;
+
+fn new_resize_protocol(protocol: ProtocolType, image: image::DynamicImage) -> StatefulProtocol {
+    let protocol_type = match protocol {
+        ProtocolType::Halfblocks => StatefulProtocolType::Halfblocks(Halfblocks::default()),
+        ProtocolType::Sixel => StatefulProtocolType::Sixel(Sixel::default()),
+        ProtocolType::Kitty => {
+            StatefulProtocolType::Kitty(StatefulKitty::new(1, KittyOptions::default()))
+        }
+        ProtocolType::Iterm2 => StatefulProtocolType::ITerm2(Iterm2::default()),
+    };
+    StatefulProtocol::new(image, FontSize::new(10, 20), None, protocol_type)
+}
 
 fn bench_resize_encode_render(c: &mut Criterion) {
     let image = image::ImageReader::open("./assets/Ada.png")
@@ -33,9 +52,7 @@ fn bench_resize_encode_render(c: &mut Criterion) {
         };
         c.bench_function(&format!("resize_encode_render_{protocol_str}"), |b| {
             b.iter(|| {
-                let mut picker = Picker::halfblocks();
-                picker.set_protocol_type(protocol);
-                let mut proto = picker.new_resize_protocol(black_box(image.clone()));
+                let mut proto = new_resize_protocol(protocol, black_box(image.clone()));
 
                 let area = Rect::new(0, 0, 10, 10);
                 let buf = Buffer::empty(area);
@@ -47,9 +64,7 @@ fn bench_resize_encode_render(c: &mut Criterion) {
 
         c.bench_function(&format!("resize_encode_{protocol_str}"), |b| {
             b.iter(|| {
-                let mut picker = Picker::halfblocks();
-                picker.set_protocol_type(protocol);
-                let mut proto = picker.new_resize_protocol(black_box(image.clone()));
+                let mut proto = new_resize_protocol(protocol, black_box(image.clone()));
 
                 let area = Size::new(10, 10);
                 proto.resize_encode(&Resize::Fit(None), black_box(area));

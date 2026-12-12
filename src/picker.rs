@@ -96,8 +96,8 @@ const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 /// them.
 ///
 /// Settings that work on any terminal are setters on the [Picker], and can be changed at any
-/// time: [Picker::set_protocol_type], [Picker::set_background_color] and
-/// [Picker::set_kitty_alternate_ids].
+/// time: [Picker::set_background_color] and [Picker::set_kitty_alternate_ids]. The protocol is the
+/// one that was detected, and [Picker::to_halfblocks] makes a copy that uses halfblocks instead.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Picker {
@@ -134,17 +134,6 @@ pub enum ProtocolType {
     Sixel,
     Kitty,
     Iterm2,
-}
-
-impl ProtocolType {
-    pub fn next(&self) -> ProtocolType {
-        match self {
-            ProtocolType::Halfblocks => ProtocolType::Sixel,
-            ProtocolType::Sixel => ProtocolType::Kitty,
-            ProtocolType::Kitty => ProtocolType::Iterm2,
-            ProtocolType::Iterm2 => ProtocolType::Halfblocks,
-        }
-    }
 }
 
 /// Helper for building widgets
@@ -281,9 +270,22 @@ impl Picker {
         self.protocol_type
     }
 
-    /// Force a protocol type.
-    pub fn set_protocol_type(&mut self, protocol_type: ProtocolType) {
+    /// Force a protocol type, for tests of a specific protocol without a terminal.
+    #[cfg(test)]
+    pub(crate) fn set_protocol_type(&mut self, protocol_type: ProtocolType) {
         self.protocol_type = protocol_type;
+    }
+
+    /// A copy of this picker that makes halfblocks, with the same font size and settings.
+    ///
+    /// Halfblocks work in any terminal, so this is a way to turn graphics off, for example for an
+    /// option in the app. Unlike [Picker::halfblocks], the font size is the detected one. Keep the
+    /// original around to switch back to.
+    pub fn to_halfblocks(&self) -> Self {
+        Self {
+            protocol_type: ProtocolType::Halfblocks,
+            ..self.clone()
+        }
     }
 
     /// Returns the [FontSize] detected by [Picker::from_query_stdio].
@@ -1076,16 +1078,26 @@ mod tests {
     }
 
     #[test]
-    fn test_cycle_protocol() {
-        let mut proto = ProtocolType::Halfblocks;
-        proto = proto.next();
-        assert_eq!(proto, ProtocolType::Sixel);
-        proto = proto.next();
-        assert_eq!(proto, ProtocolType::Kitty);
-        proto = proto.next();
-        assert_eq!(proto, ProtocolType::Iterm2);
-        proto = proto.next();
-        assert_eq!(proto, ProtocolType::Halfblocks);
+    fn test_to_halfblocks_keeps_the_rest_of_the_picker() {
+        let mut picker = Picker {
+            font_size: FontSize::new(9, 18),
+            protocol_type: ProtocolType::Kitty,
+            background_color: None,
+            is_tmux: true,
+            kitty_config: KittyConfig::default(),
+        };
+        picker.set_background_color(Some((1, 2, 3)));
+
+        let halfblocks = picker.to_halfblocks();
+        assert_eq!(halfblocks.protocol_type(), ProtocolType::Halfblocks);
+        assert_eq!(
+            (halfblocks.font_size().width, halfblocks.font_size().height),
+            (9, 18)
+        );
+        assert!(halfblocks.tmux_detected());
+        assert_eq!(halfblocks.background_color, picker.background_color);
+        // The original is untouched.
+        assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
     }
 
     #[test]
