@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.2](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.1...v13.0.0-rc.2) - 2026-12-12
+
+### Added
+
+- [**breaking**] Picker::set_background_color takes an RGB tuple
+- [**breaking**] Picker stores KittyConfig instead of capabilities
+
+### Other
+
+- explain QueryStdioOptions::blacklist_protocols
+- point to the capabilities and to the background color setter
+
 ### Changed
 
 - **Breaking:** `Picker::set_background_color` takes `Option<(u8, u8, u8)>`, an opaque color, to match `Capability::Background`
