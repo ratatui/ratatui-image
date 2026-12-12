@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Blacklist Kitty in iTerm2 again, now by its XTVERSION reply. It answers the Kitty query but has no unicode placeholders, and the env-var check that excluded it was removed with the env-var guessing
+
 ### Changed
 
 - **Breaking:** `Picker::set_background_color` takes `Option<(u8, u8, u8)>`, an opaque color, to match `Capability::Background`

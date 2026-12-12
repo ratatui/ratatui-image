@@ -182,7 +182,7 @@ iTerm2    | `iTerm2` | ✔️ | -  | Sort of reference for the `iTerm2` protocol
 mlterm    | `Sixel`  | ✔️ | ✔️ | Quite slow but no glitches.
 Black Box | `Sixel`  | ✔️ | -  | Confirmed only with the flatpak version, most distro packages don't enable Sixel support.
 Bobcat    | `iTerm2` | ✔️ | -  | Has a unique `1337` code in reply to `DA1` for iTerm2.
-Konsole   | `iTerm2` | ❌ | ❌ | [Clears one extra column](https://bugs.kde.org/show_bug.cgi?id=529742)
+Konsole   | -        | ❌ | ❌ | Unsupported: [erases unrelated images to the right](https://bugs.kde.org/show_bug.cgi?id=529857) and [clears one extra column](https://bugs.kde.org/show_bug.cgi?id=529742) with `Sixel` and `iTerm2`, and no unicode placeholders for `Kitty`. Falls back to halfblocks.
 Alacritty | `Sixel`  | ❌ | -  | Is probably never getting any graphics support by principle.
 Contour   | `Sixel`  | ❌ | ❌ | Does not clear graphics.
 ctx       | `Sixel`  | ❌ | ❌ | Buggy.

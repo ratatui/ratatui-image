@@ -72,8 +72,8 @@ pub enum Capability {
     /// `WezTerm 20240203-110809-5046fc22`.
     ///
     /// The format is up to the terminal. Some protocol choices are made based on it, such as not
-    /// using kitty graphics in WezTerm, Konsole and contour, and not using sixel or iTerm2 images
-    /// in Konsole.
+    /// using kitty graphics in WezTerm, Konsole, contour and iTerm2, and not using sixel or iTerm2
+    /// images in Konsole.
     XtVersion(String),
     /// A reply that was not recognized as a response to the built-in queries, as received. See
     /// [`cap_parser::QueryStdioOptions::extra_queries`] on how to make custom queries and get the
@@ -538,9 +538,12 @@ fn blacklisted_by_terminal(
                 blacklist_protocols.push(ProtocolType::Iterm2);
             }
             // These terminals do implement Kitty, but not the unicode-placeholders part.
+            // iTerm2 also answers the Kitty query (since 3.6), but has no unicode placeholders,
+            // and its native iTerm2 protocol works.
             if name.starts_with("WezTerm ")
                 || name.starts_with("Konsole ")
                 || name.starts_with("contour ")
+                || name.starts_with("iTerm2 ")
             {
                 blacklist_protocols.push(ProtocolType::Kitty);
             }
@@ -568,7 +571,8 @@ fn interpret_parser_responses(
         if let Some(capability) = match response {
             Response::Kitty => {
                 if !blacklist_protocols.contains(&ProtocolType::Kitty) {
-                    // The query is also blacklisted, so this blacklist check is actually redundant.
+                    // The terminal-specific blacklist comes from XTVERSION, which is only known after the
+                    // Kitty query was sent, so the terminal can still report Kitty as a capability.
                     proto = Some(ProtocolType::Kitty);
                 }
                 Some(Capability::Kitty)
@@ -1446,6 +1450,22 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn test_xtversion_of_iterm2_blacklists_kitty() {
+        let responses = vec![
+            Response::Kitty,
+            Response::Sixel,
+            Response::Iterm2CellSize {
+                width: 5.5,
+                height: 12.0,
+                scale: Some(2.0),
+            },
+            Response::XtVersion("iTerm2 3.7.9".to_string()),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
     }
 
     #[test]
