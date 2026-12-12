@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `Picker::from_query_stdio_with_options` returns `(Picker, Vec<Capability>)` and `Picker::capabilities()` is removed. `Picker::from_query_stdio` is unchanged
+- **Breaking:** serialized `Picker` has a `kitty_config` object (`compress`, `shared_memory`, `alternate_ids`) instead of `capabilities` and `kitty_alternate_ids`
+
 ## [13.0.0-rc.1](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.0...v13.0.0-rc.1) - 2026-12-10
 
 ### Added
