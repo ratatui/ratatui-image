@@ -60,6 +60,8 @@ struct App {
     image_source_path: PathBuf,
 
     picker: Picker,
+    /// The picker that is not in use: the detected one, or its halfblocks copy.
+    other_picker: Picker,
     caps: Vec<Capability>,
     image_source: DynamicImage,
     image_static: Protocol,
@@ -140,6 +142,7 @@ impl App {
             background,
             show_images: ShowImages::All,
             split_percent: 70,
+            other_picker: picker.to_halfblocks(),
             picker,
             caps,
             image_source,
@@ -167,14 +170,10 @@ impl App {
                 }
             }
             'i' => {
-                // Normally, we *never* would want to switch the detected protocol.
-                // This is for some debug session, where you want to test some other protocol than
-                // the detected.
-                // Changing "live" is also quite hazardous, as this will render some artifacts in
-                // between, or even trigger error messages, or crashes.
-                // If you need to "downgrade" e.g. to Halfblocks, then do it before any renders.
-                let next = self.picker.protocol_type().next();
-                self.picker.set_protocol_type(next);
+                // Switch between the detected protocol and halfblocks.
+                // Changing "live" can render some artifacts in between, as the terminal still has
+                // the previous images.
+                std::mem::swap(&mut self.picker, &mut self.other_picker);
                 self.reset_images();
             }
             'o' => {
@@ -398,8 +397,11 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
                 app.picker.font_size().width,
                 app.picker.font_size().height
             )),
-            Line::from(format!("Protocol: {:?}", app.picker.protocol_type())),
             Line::from("Key bindings:"),
+            Line::from(vec![
+                Span::from("i").green(),
+                Span::from(format!(": protocol ({:?})", app.picker.protocol_type())),
+            ]),
             Line::from(vec![
                 Span::from("H").green(),
                 Span::from("/"),
