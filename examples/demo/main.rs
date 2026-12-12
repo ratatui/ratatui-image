@@ -399,6 +399,10 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
             )),
             Line::from("Key bindings:"),
             Line::from(vec![
+                Span::from("i").green(),
+                Span::from(format!(": protocol ({:?})", app.picker.protocol_type())),
+            ]),
+            Line::from(vec![
                 Span::from("H").green(),
                 Span::from("/"),
                 Span::from("L").green(),
@@ -408,10 +412,6 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
             Line::from(vec![
                 Span::from("t").green(),
                 Span::from(format!(": toggle ({:?})", app.show_images)),
-            ]),
-            Line::from(vec![
-                Span::from("i").green(),
-                Span::from(format!(": protocol ({:?})", app.picker.protocol_type())),
             ]),
             Line::from(vec![
                 Span::from("h").green(),
