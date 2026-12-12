@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.2](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.1...v13.0.0-rc.2) - 2026-12-12
+
+### Added
+
+- [**breaking**] Picker stores KittyConfig instead of capabilities
+
+### Other
+
+- say which options are queried and which are set on Picker
+
 ### Changed
 
 - **Breaking:** `Picker::from_query_stdio_with_options` returns `(Picker, Vec<Capability>)` and `Picker::capabilities()` is removed. `Picker::from_query_stdio` is unchanged
