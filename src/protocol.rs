@@ -283,18 +283,45 @@ impl ImageSource {
     }
 }
 
-// Transparency needs explicit erasing of stale characters, or they stay behind the rendered
-// image due to skipping of the following characters _in the terminal buffer_.
-// DECERA does not work in WezTerm, however ECH and and cursor CUD and CUU do.
-// For each line, erase `width` characters, then move back and place image.
+/// Erase stale cells under an image by overwriting them with spaces.
+///
+/// Transparent pixels would otherwise show old characters, and Sixel and iTerm2 force the cells
+/// under the image to skip (see [`ratatui::buffer::CellDiffOption`]), which means they are not
+/// emitted to the terminal (as this would overwrite the image at a stage we have no control over).
+///
+/// Spaces are used instead of ECH "erase character" (`CSI n X`, where `n` is the number of
+/// characters, so it can blank out a row partially), because Zellij only drops old sixel pixels
+/// from cells that are written to.
+///
+/// DECERA "erase rectangular area" (`CSI Pt ; Pl ; Pb ; Pr $ z`, reported by terminals as
+/// `RectangularOps`) would erase the area with one sequence, but its coordinates are absolute on
+/// the terminal screen. That is wrong under tmux passthrough, and for widgets that render into an
+/// intermediate [`ratatui::buffer::Buffer`] and copy the cells into the frame later, while the
+/// cursor-relative spaces do not depend on where the image ends up. It also never worked in xterm
+/// and WezTerm.
+///
+/// The cursor is expected to be at the top-left cell of the image, and is left there for the
+/// image data that follows.
+///
+/// - `ESC 7`, DECSC (save cursor): remembers the top-left cell of the image.
+/// - `width` spaces: blank one row of the area. The cursor ends up right of the area, or in the
+///   terminal's pending-wrap state if the area touches the right edge of the screen.
+/// - `ESC 8`, DECRC (restore cursor): jumps back to the top-left cell of the image after every
+///   row. This is used instead of moving left by `width`, which is off by one when the cursor is
+///   in the pending-wrap state.
+/// - `CSI n B`, CUD (cursor down `n` rows): moves from the top-left cell to the start of row
+///   `n`. Sent after restoring on every row except the last, so that the last restore leaves the
+///   cursor on the top-left cell.
+///
+/// Note that the blank spaces are not written to [`ratatui::buffer::Buffer`], so they do not affect
+/// ratatui's diffing. Each protocol must deal with skipping on its own.
 pub(crate) fn clear_area(data: &mut String, escape: &str, width: u16, height: u16) {
-    if height == 1 {
-        // If the image is a single row then we don't need to move the cursor around at all.
-        write!(data, "{escape}[{width}X").unwrap();
-    } else {
-        for _ in 0..height {
-            write!(data, "{escape}[{width}X{escape}[1B").unwrap();
+    let blanks = " ".repeat(width as usize);
+    write!(data, "{escape}7").unwrap();
+    for row in 0..height {
+        write!(data, "{blanks}{escape}8").unwrap();
+        if row + 1 < height {
+            write!(data, "{escape}[{}B", row + 1).unwrap();
         }
-        write!(data, "{escape}[{height}A").unwrap();
     }
 }
