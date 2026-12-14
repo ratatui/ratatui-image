@@ -14,30 +14,54 @@ use ratatui::{
 };
 
 use super::{ProtocolTrait, StatefulProtocolTrait, clear_area};
+use crate::picker::ClearArea;
 use crate::{
     Result, errors::Errors, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH,
 };
 
+/// The sixel data of an image, to be rendered into a single cell.
+///
+/// The data begins with sequences that erase the cells behind the image if it has an alpha channel,
+/// see [`crate::picker::ClearArea`].
 #[derive(Clone, Default)]
 pub struct Sixel {
     pub data: String,
     pub size: Size,
     pub is_tmux: bool,
+    /// When to erase the cells behind the image.
+    pub(crate) clear_mode: ClearArea,
+    /// Whether the data begins with the sequences that erase the cells behind the image, which is
+    /// `clear_mode` resolved for the encoded image.
+    pub(crate) clears_area: bool,
 }
 
 impl Sixel {
+    /// Erases the cells behind the image if it has an alpha channel, like
+    /// [`ClearArea::Alpha`]. Use [`crate::picker::Picker`] to choose.
     pub fn new(image: DynamicImage, size: Size, is_tmux: bool) -> Result<Self> {
-        let data = encode(&image, size, is_tmux)?;
+        Self::with_clear_area(image, size, is_tmux, ClearArea::default())
+    }
+
+    pub(crate) fn with_clear_area(
+        image: DynamicImage,
+        size: Size,
+        is_tmux: bool,
+        clear_mode: ClearArea,
+    ) -> Result<Self> {
+        let clears_area = clear_mode.needed(&image);
+        let data = encode(&image, size, is_tmux, clears_area)?;
         Ok(Self {
             data,
             size,
             is_tmux,
+            clear_mode,
+            clears_area,
         })
     }
 }
 
 // TODO: change E to sixel_rs::status::Error and map when calling
-fn encode(img: &DynamicImage, size: Size, is_tmux: bool) -> Result<String> {
+fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear: bool) -> Result<String> {
     let (w, h) = (img.width(), img.height());
     let img_rgba8 = img.to_rgba8();
     let bytes = img_rgba8.as_raw();
@@ -64,11 +88,15 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool) -> Result<String> {
         // The clear sequence must be inside the tmux passthrough since it uses
         // doubled escapes.
         data.push_str(start);
-        clear_area(&mut data, escape, width, height);
+        if clear {
+            clear_area(&mut data, escape, width, height);
+        }
         data.push_str(&sixel_data);
         data.push_str(end);
     } else {
-        clear_area(&mut data, escape, width, height);
+        if clear {
+            clear_area(&mut data, escape, width, height);
+        }
         data.push_str(&sixel_data);
     }
 
@@ -111,10 +139,12 @@ pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
 
 impl StatefulProtocolTrait for Sixel {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        let data = encode(&img, size, self.is_tmux)?;
+        let clears_area = self.clear_mode.needed(&img);
+        let data = encode(&img, size, self.is_tmux, clears_area)?;
         *self = Sixel {
             data,
             size,
+            clears_area,
             ..*self
         };
         Ok(())

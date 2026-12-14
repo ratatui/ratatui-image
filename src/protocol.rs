@@ -264,15 +264,7 @@ impl ImageSource {
         image.as_bytes().hash(&mut state);
         let hash = state.finish();
 
-        // We only need to underlay the background color here if it's not completely transparent.
-        if let Some(background_color) = background_color
-            && background_color.0[3] != 0
-        {
-            let mut bg: DynamicImage =
-                ImageBuffer::from_pixel(image.width(), image.height(), background_color).into();
-            imageops::overlay(&mut bg, &image, 0, 0);
-            image = bg;
-        }
+        image = composite_background(image, background_color);
 
         ImageSource {
             image,
@@ -283,10 +275,49 @@ impl ImageSource {
     }
 }
 
+/// Draw the image onto a `width` by `height` canvas filled with `color`.
+///
+/// The result has no alpha channel if `color` is opaque, since then nothing can be transparent.
+/// Otherwise the alpha channel is kept.
+///
+/// Whether an image has an alpha channel is what decides if the cells behind it must be erased,
+/// see [`clear_area`], so whatever composites an image onto an opaque color must drop it.
+pub(crate) fn overlay_on_color(
+    image: &DynamicImage,
+    width: u32,
+    height: u32,
+    color: Rgba<u8>,
+) -> DynamicImage {
+    let mut canvas: DynamicImage = ImageBuffer::from_pixel(width, height, color).into();
+    imageops::overlay(&mut canvas, image, 0, 0);
+    if color.0[3] == 255 {
+        DynamicImage::ImageRgb8(canvas.to_rgb8())
+    } else {
+        canvas
+    }
+}
+
+/// Composite the image onto the background color, unless that is not needed because the color is
+/// absent or transparent, or the image has no alpha channel.
+pub(crate) fn composite_background(
+    image: DynamicImage,
+    background_color: Option<Rgba<u8>>,
+) -> DynamicImage {
+    let Some(background_color) = background_color else {
+        return image;
+    };
+    if background_color.0[3] == 0 || !image.color().has_alpha() {
+        return image;
+    }
+    overlay_on_color(&image, image.width(), image.height(), background_color)
+}
+
 // Transparency needs explicit erasing of stale characters, or they stay behind the rendered
 // image due to skipping of the following characters _in the terminal buffer_.
 // DECERA does not work in WezTerm, however ECH and and cursor CUD and CUU do.
 // For each line, erase `width` characters, then move back and place image.
+//
+// Not needed if the image has no alpha channel.
 pub(crate) fn clear_area(data: &mut String, escape: &str, width: u16, height: u16) {
     if height == 1 {
         // If the image is a single row then we don't need to move the cursor around at all.

@@ -11,7 +11,7 @@ use crate::{
     FontSize, Resize, Result,
     errors::Errors,
     protocol::{
-        Protocol, StatefulProtocol, StatefulProtocolType,
+        Protocol, StatefulProtocol, StatefulProtocolType, composite_background,
         halfblocks::Halfblocks,
         iterm2::Iterm2,
         kitty::{Kitty, KittyOptions, StatefulKitty},
@@ -96,8 +96,26 @@ const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 /// them.
 ///
 /// Settings that work on any terminal are setters on the [Picker], and can be changed at any
-/// time: [Picker::set_background_color] and [Picker::set_kitty_alternate_ids]. The protocol is the
-/// one that was detected, and [Picker::to_halfblocks] makes a copy that uses halfblocks instead.
+/// time: [Picker::set_background_color], [Picker::set_clear_area] and
+/// [Picker::set_kitty_alternate_ids]. The protocol is the one that was detected, and
+/// [Picker::to_halfblocks] makes a copy that uses halfblocks instead.
+///
+/// # Transparency
+///
+/// Since the cells under an image are skipped when rendering, whatever was there before stays in
+/// the terminal and would show through transparent pixels. Sixel and iTerm2 images that have an
+/// alpha channel therefore erase the cells behind them first (see [ClearArea]).
+///
+/// Sixels only have binary transparency and look bad with it, so for them it is recommended to set
+/// a background color with [Picker::set_background_color]: it composes the image over the
+/// background color, removing any transparency, which also means that nothing needs to be erased.
+/// You can query the background color with
+/// [`QueryStdioOptions::terminal_background_color_osc`] and read it from the capabilities at
+/// [`Capability::Background`] if the terminal supports it. The demo showcases exactly this.
+///
+/// [Picker::set_clear_area] can turn the erase off if the area is known to be clear, which is
+/// intended for some special cases outside of typical TUI applications. It can also force it on as
+/// a workaround for a terminal that needs it even for opaque images.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
 pub struct Picker {
@@ -108,6 +126,58 @@ pub struct Picker {
     pub(crate) is_tmux: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     kitty_config: KittyConfig,
+    #[cfg_attr(feature = "serde", serde(default))]
+    clear_area: ClearArea,
+}
+
+/// Whether sixel and iTerm2 images erase the cells behind them first, see
+/// [Picker::set_clear_area].
+///
+/// Erasing is done with the sequences `ECH`, `CUD` and `CUU`, which are part of the data of the
+/// image, in front of the image sequence. It is only needed so that transparent pixels do not show
+/// what was in the cells before: the buffer skips the cells under the image, so whatever the
+/// terminal has there stays. Kitty and halfblocks never erase.
+#[derive(PartialEq, Eq, Clone, Debug, Copy, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Deserialize, Serialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum ClearArea {
+    /// Always erase the cells behind the image, even if it is opaque.
+    ///
+    /// This is only a workaround, for a terminal or multiplexer that needs the erase, or for an
+    /// inaccurate font size that leaves the image short of its cells. Please report it if you
+    /// need it.
+    Always,
+    /// Erase the cells behind the image if it has an alpha channel. This is the default.
+    ///
+    /// Images are composited onto the [background color](Picker::set_background_color), which drops
+    /// the alpha channel, so with a background color nothing is erased. Images that have no alpha
+    /// channel to begin with, like JPEG, are not erased either.
+    #[default]
+    Alpha,
+    /// Never erase the cells behind the image, only emit the image data, without the erase
+    /// sequences.
+    ///
+    /// Only use this if the area is known to be clear, for example when appending to the output,
+    /// or after clearing the terminal. Otherwise transparent pixels will show what was in the
+    /// cells before.
+    ///
+    /// iTerm2 images also stop being sent with `doNotMoveCursor`, so the cursor moves past the
+    /// image like it does for sixels, which suits appending to the output.
+    Never,
+}
+
+impl ClearArea {
+    /// Whether the cells behind this image need to be erased.
+    pub(crate) fn needed(self, image: &DynamicImage) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Alpha => image.color().has_alpha(),
+            Self::Never => false,
+        }
+    }
 }
 
 /// Kitty settings of a [Picker], the basis for the [KittyOptions] of each new image.
@@ -213,6 +283,7 @@ impl Picker {
                     protocol_type,
                     is_tmux,
                     kitty_config,
+                    clear_area: ClearArea::default(),
                 };
                 Ok((picker, caps))
             }
@@ -262,6 +333,7 @@ impl Picker {
             protocol_type: ProtocolType::Halfblocks,
             is_tmux: false,
             kitty_config: KittyConfig::default(),
+            clear_area: ClearArea::default(),
         }
     }
 
@@ -305,17 +377,40 @@ impl Picker {
     /// Set the background color, as an opaque RGB color. `None` is the default, transparent black.
     ///
     /// With any protocol, this is the fill for the padding around an image that is resized to fit
-    /// an area. Images from [Picker::new_resize_protocol] are also composited onto it, which
-    /// replaces their transparency with the color.
+    /// an area. Images are also composited onto it, which replaces their transparency with the
+    /// color.
     ///
     /// For sixels, this also fixes the look of images with an alpha channel, since sixels only have
     /// binary transparency. The image has to be composited onto the color that it is displayed on.
     ///
-    /// What color that is depends on the application, which may draw any background around the
-    /// image. [`QueryStdioOptions::terminal_background_color_osc`] queries the terminal's own
-    /// default background, and has an example.
+    /// Since the images are then opaque, sixel and iTerm2 do not erase the cells behind them by
+    /// default, and emit only the image data, without the erase sequences (`ECH`, `CUD`, `CUU`).
+    /// See [Picker::set_clear_area].
+    ///
+    /// Only images created after this call are affected.
+    ///
+    /// What color that is depends on the application and specific desired placement.
+    /// For example, if the image is placed inside some block that already has a background color,
+    /// also using that color as background would be desireable.
+    /// If there is no specific background color around the image, it is possible to query the
+    /// terminal for the default background color with
+    /// [`QueryStdioOptions::terminal_background_color_osc`], the reply will be found in
+    /// [`Capability::Background`].
     pub fn set_background_color(&mut self, background_color: Option<(u8, u8, u8)>) {
         self.background_color = background_color.map(|(r, g, b)| Rgba([r, g, b, 255]));
+    }
+
+    /// Set whether sixel and iTerm2 images erase the cells behind them first. The default is
+    /// [`ClearArea::Alpha`]: only if the image has an alpha channel, which is not the case after
+    /// [Picker::set_background_color]. Kitty and halfblocks never erase.
+    ///
+    /// [`ClearArea::Never`] makes the data of the images only the image sequence, which is for
+    /// when the area is known to be clear anyway, regardless of any transparency.
+    /// [`ClearArea::Always`] erases even opaque images.
+    ///
+    /// Only images created after this call are affected.
+    pub fn set_clear_area(&mut self, clear_area: ClearArea) {
+        self.clear_area = clear_area;
     }
 
     /// Kitty only: transmit a replacement image under a different ID than the displayed one.
@@ -360,16 +455,27 @@ impl Picker {
     ///
     /// The image must match the given area at the terminal's current font size.
     pub(crate) fn new_protocol_raw(&self, image: DynamicImage, size: Size) -> Result<Protocol> {
+        let image = composite_background(image, self.background_color);
         match self.protocol_type {
             ProtocolType::Halfblocks => Ok(Protocol::Halfblocks(Halfblocks::new(image, size)?)),
-            ProtocolType::Sixel => Ok(Protocol::Sixel(Sixel::new(image, size, self.is_tmux)?)),
+            ProtocolType::Sixel => Ok(Protocol::Sixel(Sixel::with_clear_area(
+                image,
+                size,
+                self.is_tmux,
+                self.clear_area,
+            )?)),
             ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new(
                 image,
                 size,
                 self.kitty_id(),
                 self.kitty_options(),
             )?)),
-            ProtocolType::Iterm2 => Ok(Protocol::ITerm2(Iterm2::new(image, size, self.is_tmux)?)),
+            ProtocolType::Iterm2 => Ok(Protocol::ITerm2(Iterm2::with_clear_area(
+                image,
+                size,
+                self.is_tmux,
+                self.clear_area,
+            )?)),
         }
     }
 
@@ -400,6 +506,7 @@ impl Picker {
             ProtocolType::Halfblocks => StatefulProtocolType::Halfblocks(Halfblocks::default()),
             ProtocolType::Sixel => StatefulProtocolType::Sixel(Sixel {
                 is_tmux: self.is_tmux,
+                clear_mode: self.clear_area,
                 ..Sixel::default()
             }),
             ProtocolType::Kitty => StatefulProtocolType::Kitty(StatefulKitty::new(
@@ -408,6 +515,7 @@ impl Picker {
             )),
             ProtocolType::Iterm2 => StatefulProtocolType::ITerm2(Iterm2 {
                 is_tmux: self.is_tmux,
+                clear_mode: self.clear_area,
                 ..Iterm2::default()
             }),
         };
@@ -428,6 +536,7 @@ static DEFAULT_PICKER: Picker = Picker {
         shared_memory: false,
         alternate_ids: false,
     },
+    clear_area: ClearArea::Alpha,
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -880,10 +989,16 @@ mod tests {
     #[cfg(not(windows))]
     use std::os::fd::OwnedFd;
 
+    use crate::ResizeEncodeRender;
     use crate::{
-        FontSize,
-        picker::{Capability, KittyConfig, Picker, ProtocolType, cap_parser::QueryStdioOptions},
+        FontSize, Resize,
+        picker::{
+            Capability, ClearArea, KittyConfig, Picker, ProtocolType, cap_parser::QueryStdioOptions,
+        },
+        protocol::{Protocol, StatefulProtocolType},
     };
+    use image::DynamicImage;
+    use ratatui::layout::Size;
 
     use super::{cap_parser::Response, interpret_parser_responses};
 
@@ -1082,6 +1197,177 @@ mod tests {
         );
     }
 
+    /// The data of a new sixel or iTerm2 image that fits exactly into 2x2 cells.
+    fn encoded(
+        protocol_type: ProtocolType,
+        background: Option<(u8, u8, u8)>,
+        clear_area: ClearArea,
+        image: DynamicImage,
+    ) -> String {
+        let mut picker = Picker {
+            font_size: FontSize::new(8, 16),
+            protocol_type,
+            background_color: None,
+            is_tmux: false,
+            kitty_config: KittyConfig::default(),
+            clear_area: ClearArea::default(),
+        };
+        picker.set_background_color(background);
+        picker.set_clear_area(clear_area);
+        match picker
+            .new_protocol(image, Size::new(2, 2), Resize::Fit(None))
+            .unwrap()
+        {
+            Protocol::Sixel(p) => p.data,
+            Protocol::ITerm2(p) => p.data,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn test_clear_only_if_transparent() {
+        let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            32,
+            image::Rgba([255, 0, 0, 0]),
+        ));
+        let opaque =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+        for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
+            let data = encoded(
+                protocol_type,
+                None,
+                ClearArea::default(),
+                transparent.clone(),
+            );
+            assert!(data.starts_with("\x1b[2X"), "{protocol_type:?}");
+
+            // With a background color the image is composited, and only the image remains.
+            let data = encoded(
+                protocol_type,
+                Some((1, 2, 3)),
+                ClearArea::default(),
+                transparent.clone(),
+            );
+            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+            assert!(data.starts_with("\x1bP") || data.starts_with("\x1b]1337"));
+
+            let data = encoded(protocol_type, None, ClearArea::default(), opaque.clone());
+            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+        }
+    }
+
+    #[test]
+    fn test_alpha_is_dropped_only_by_an_opaque_background() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            32,
+            image::Rgba([255, 0, 0, 100]),
+        ));
+        let has_alpha = |background: Option<image::Rgba<u8>>, size: Size| {
+            let resized = Resize::Fit(None).resize(&image, FontSize::new(8, 16), size, background);
+            let composited = crate::protocol::composite_background(resized, background);
+            composited.color().has_alpha()
+        };
+        let opaque = Some(image::Rgba([1, 2, 3, 255]));
+        let translucent = Some(image::Rgba([1, 2, 3, 128]));
+        // Exact fit and padded.
+        for size in [Size::new(2, 2), Size::new(4, 4)] {
+            assert!(has_alpha(None, size));
+            assert!(has_alpha(translucent, size));
+            assert!(!has_alpha(opaque, size));
+        }
+    }
+
+    #[test]
+    fn test_clear_area_modes() {
+        let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            32,
+            image::Rgba([255, 0, 0, 0]),
+        ));
+        let opaque =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+        for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
+            for (mode, image, background, clears) in [
+                (ClearArea::Always, &opaque, None, true),
+                (ClearArea::Always, &transparent, Some((1, 2, 3)), true),
+                (ClearArea::Alpha, &opaque, None, false),
+                (ClearArea::Alpha, &transparent, None, true),
+                (ClearArea::Alpha, &transparent, Some((1, 2, 3)), false),
+                (ClearArea::Never, &opaque, None, false),
+                (ClearArea::Never, &transparent, None, false),
+            ] {
+                let data = encoded(protocol_type, background, mode, image.clone());
+                assert_eq!(
+                    data.contains("\x1b["),
+                    clears,
+                    "{protocol_type:?} {mode:?} {background:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_iterm2_moves_the_cursor_only_if_never_clearing() {
+        let image =
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+        for (mode, fixed) in [
+            (ClearArea::Always, true),
+            (ClearArea::Alpha, true),
+            (ClearArea::Never, false),
+        ] {
+            let data = encoded(ProtocolType::Iterm2, None, mode, image.clone());
+            assert_eq!(data.contains("doNotMoveCursor=1"), fixed, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_clear_area_mode_reaches_the_stateful_protocol() {
+        let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            32,
+            image::Rgba([255, 0, 0, 0]),
+        ));
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Sixel);
+        for (mode, clears) in [
+            (ClearArea::Always, true),
+            (ClearArea::Alpha, true),
+            (ClearArea::Never, false),
+        ] {
+            picker.set_clear_area(mode);
+            let mut protocol = picker.new_resize_protocol(transparent.clone());
+            protocol.resize_encode(&Resize::Fit(None), Size::new(2, 2));
+            let StatefulProtocolType::Sixel(sixel) = protocol.protocol_type_owned() else {
+                unreachable!()
+            };
+            assert_eq!(sixel.clears_area, clears, "{mode:?}");
+            assert_eq!(sixel.data.contains("\x1b["), clears, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn test_no_clear_if_resized_to_exact_fit() {
+        // 4x4 cells of image, resized down to exactly 2x2 cells: no padding needed.
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            64,
+            image::Rgba([255, 0, 0, 0]),
+        ));
+        for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
+            let data = encoded(
+                protocol_type,
+                Some((1, 2, 3)),
+                ClearArea::default(),
+                image.clone(),
+            );
+            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+            let data = encoded(protocol_type, None, ClearArea::default(), image.clone());
+            assert!(data.starts_with("\x1b[2X"), "{protocol_type:?}");
+        }
+    }
+
     #[test]
     fn test_to_halfblocks_keeps_the_rest_of_the_picker() {
         let mut picker = Picker {
@@ -1090,6 +1376,7 @@ mod tests {
             background_color: None,
             is_tmux: true,
             kitty_config: KittyConfig::default(),
+            clear_area: ClearArea::default(),
         };
         picker.set_background_color(Some((1, 2, 3)));
 
@@ -1165,6 +1452,7 @@ mod tests {
             background_color: None,
             is_tmux: true,
             kitty_config: KittyConfig::default(),
+            clear_area: ClearArea::default(),
         };
         assert!(picker.tmux_detected());
 

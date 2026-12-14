@@ -3,7 +3,7 @@ use crate::{
     FontSize, Resize,
     errors::Errors,
     picker::{Picker, ProtocolType},
-    protocol::{Protocol, ProtocolTrait, halfblocks::Halfblocks, kitty::Kitty, sixel::Sixel},
+    protocol::{Protocol, ProtocolTrait, halfblocks::Halfblocks, kitty::Kitty},
     sliced::sixel_slice::SlicedSixel,
 };
 use image::DynamicImage;
@@ -187,14 +187,12 @@ impl SlicedProtocol {
                 Ok(SlicedProtocol::Kitty(kitty))
             }
             ProtocolType::Sixel => {
-                let font_size = picker.font_size();
+                let Protocol::Sixel(sixel) = picker.new_protocol(dyn_img, size, resize)? else {
+                    unreachable!("ProtocolType::Sixel must produce Protocol::Sixel");
+                };
 
-                let actual_size = resize.size_for(&dyn_img, font_size, size);
-                let dyn_img = resize.resize(&dyn_img, font_size, actual_size, None);
-
-                let sixel = Sixel::new(dyn_img, actual_size, picker.is_tmux)?;
-
-                let sliced = SlicedSixel::from_sixel(sixel, font_size.height, picker.is_tmux);
+                let sliced =
+                    SlicedSixel::from_sixel(sixel, picker.font_size().height, picker.is_tmux);
 
                 Ok(SlicedProtocol::Sixel(sliced))
             }
@@ -297,6 +295,7 @@ mod sixel_slice {
         size: Size,
         font_height: u16,
         is_tmux: bool,
+        clears_area: bool,
         dcs_prefix: &'a str,
         decgra_prefix: Option<&'a str>,
         color_defs: &'a str,
@@ -353,7 +352,9 @@ mod sixel_slice {
             let (start, escape, end) = tmux_start_escape_end(self.is_tmux);
 
             let mut data = String::from(start);
-            clear_area(&mut data, escape, width, height);
+            if self.clears_area {
+                clear_area(&mut data, escape, width, height);
+            }
             data.push_str(self.dcs_prefix);
 
             let sliced_bands = self.bands(skip_line_count, drop_line_count);
@@ -402,6 +403,7 @@ mod sixel_slice {
                     size,
                     font_height,
                     is_tmux,
+                    clears_area: s.clears_area,
                     dcs_prefix,
                     decgra_prefix,
                     color_defs,
@@ -518,8 +520,8 @@ mod sixel_slice {
 
         use crate::{
             FontSize, Resize,
-            picker::{Picker, ProtocolType},
-            protocol::sixel::Sixel,
+            picker::{ClearArea, Picker, ProtocolType},
+            protocol::{Protocol, sixel::Sixel},
             sliced::{SlicedProtocol, sixel_slice::SlicedSixel},
         };
 
@@ -531,6 +533,8 @@ mod sixel_slice {
                 data,
                 size: Size::default(),
                 is_tmux: false,
+                clears_area: true,
+                clear_mode: ClearArea::default(),
             };
             let sliced = SlicedSixel::from_sixel(sixel, 6, false);
             let sliced = sliced.borrow_dependent();
@@ -607,6 +611,59 @@ mod sixel_slice {
             // Every ESC inside the passthrough must be doubled, including the sixel terminator.
             assert!(inner.ends_with("\x1b\x1b\\"));
             assert_eq!(inner.replace("\x1b\x1b", "").matches('\x1b').count(), 0);
+        }
+
+        #[test]
+        fn test_erase_only_if_transparent() {
+            let transparent = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                160,
+                200,
+                image::Rgba([255, 0, 0, 0]),
+            ));
+            let sequence = |background: Option<(u8, u8, u8)>| {
+                let mut picker = Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Sixel);
+                picker.set_background_color(background);
+                let SlicedProtocol::Sixel(proto) =
+                    SlicedProtocol::new(&picker, transparent.clone(), None).unwrap()
+                else {
+                    panic!("expected SlicedProtocol::Sixel");
+                };
+                proto.borrow_dependent().to_sequence(0, 0, 8, 10)
+            };
+            assert!(sequence(None).starts_with("\x1b[8X"));
+            assert!(sequence(Some((1, 2, 3))).starts_with("\x1bP"));
+        }
+
+        #[test]
+        fn test_iterm2_rows_erase_only_if_transparent() {
+            let transparent = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                16,
+                32,
+                image::Rgba([255, 0, 0, 0]),
+            ));
+            let rows = |background: Option<(u8, u8, u8)>| {
+                let mut picker = Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Iterm2);
+                picker.set_background_color(background);
+                let SlicedProtocol::Sliced(rows) =
+                    SlicedProtocol::new(&picker, transparent.clone(), None).unwrap()
+                else {
+                    panic!("expected SlicedProtocol::Sliced");
+                };
+                rows.into_iter()
+                    .map(|row| match row {
+                        Protocol::ITerm2(iterm2) => iterm2.data,
+                        _ => panic!("expected Protocol::ITerm2"),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(rows(None).iter().all(|data| data.starts_with("\x1b[2X")));
+            assert!(
+                rows(Some((1, 2, 3)))
+                    .iter()
+                    .all(|data| !data.contains("\x1b["))
+            );
         }
 
         #[test]

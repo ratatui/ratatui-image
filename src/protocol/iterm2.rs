@@ -11,26 +11,45 @@ use std::{cmp::min, fmt::Write, io::Cursor};
 use crate::{Result, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH};
 
 use super::{ProtocolTrait, StatefulProtocolTrait, clear_area};
+use crate::picker::ClearArea;
 
+/// The iTerm2 image data of an image, to be rendered into a single cell.
+///
+/// The data begins with sequences that erase the cells behind the image if it has an alpha channel,
+/// see [`crate::picker::ClearArea`].
 #[derive(Clone, Default)]
 pub struct Iterm2 {
     pub data: String,
     pub size: Size,
     pub is_tmux: bool,
+    /// When to erase the cells behind the image.
+    pub(crate) clear_mode: ClearArea,
 }
 
 impl Iterm2 {
+    /// Erases the cells behind the image if it has an alpha channel, like
+    /// [`ClearArea::Alpha`]. Use [`crate::picker::Picker`] to choose.
     pub fn new(image: DynamicImage, size: Size, is_tmux: bool) -> Result<Self> {
-        let png = encode(&image, size, is_tmux)?;
+        Self::with_clear_area(image, size, is_tmux, ClearArea::default())
+    }
+
+    pub(crate) fn with_clear_area(
+        image: DynamicImage,
+        size: Size,
+        is_tmux: bool,
+        clear_mode: ClearArea,
+    ) -> Result<Self> {
+        let png = encode(&image, size, is_tmux, clear_mode)?;
         Ok(Self {
             data: png,
             size,
             is_tmux,
+            clear_mode,
         })
     }
 }
 
-fn encode(img: &DynamicImage, size: Size, is_tmux: bool) -> Result<String> {
+fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear_mode: ClearArea) -> Result<String> {
     let mut png: Vec<u8> = vec![];
     img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
 
@@ -39,14 +58,24 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool) -> Result<String> {
     let width = size.width;
     let height = size.height;
     let mut seq = String::from(start);
-    clear_area(&mut seq, escape, width, height);
+    if clear_mode.needed(img) {
+        clear_area(&mut seq, escape, width, height);
+    }
+
+    // `ClearArea::Never` is for appending to the output, so the cursor moves past the image.
+    let do_not_move_cursor = if clear_mode == ClearArea::Never {
+        ""
+    } else {
+        ";doNotMoveCursor=1"
+    };
 
     write!(
         seq,
-        "{escape}]1337;File=inline=1;size={};width={}px;height={}px;doNotMoveCursor=1:",
+        "{escape}]1337;File=inline=1;size={};width={}px;height={}px{}:",
         png.len(),
         img.width(),
         img.height(),
+        do_not_move_cursor,
     )
     .unwrap();
 
@@ -114,7 +143,7 @@ fn render_area(size: Size, area: Rect, overdraw: bool) -> Option<Rect> {
 
 impl StatefulProtocolTrait for Iterm2 {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        let data = encode(&img, size, self.is_tmux)?;
+        let data = encode(&img, size, self.is_tmux, self.clear_mode)?;
         *self = Iterm2 {
             data,
             size,

@@ -151,7 +151,7 @@ use std::{
     marker::PhantomData,
 };
 
-use image::{DynamicImage, ImageBuffer, Rgba, imageops};
+use image::{DynamicImage, Rgba};
 use protocol::Protocol;
 use ratatui::{
     buffer::Buffer,
@@ -412,6 +412,9 @@ const DEFAULT_BACKGROUND: Rgba<u8> = Rgba([0, 0, 0, 0]);
 
 impl Resize {
     /// Resize [`image::DynamicImage`] to fit into the [`Size`] or smaller.
+    ///
+    /// The image is composited onto `background_color` if it is padded to the size of the cells,
+    /// and also if it is transparent. If the color is opaque, the result has no alpha channel.
     pub fn resize(
         &self,
         image: &DynamicImage,
@@ -426,14 +429,15 @@ impl Resize {
         let mut image = self.resize_pixels(image, width, height);
 
         if image.width() != width || image.height() != height {
-            let mut bg: DynamicImage = ImageBuffer::from_pixel(
+            image = protocol::overlay_on_color(
+                &image,
                 width,
                 height,
                 background_color.unwrap_or(DEFAULT_BACKGROUND),
-            )
-            .into();
-            imageops::overlay(&mut bg, &image, 0, 0);
-            image = bg;
+            );
+        } else {
+            // No padding, but the image itself may be transparent.
+            image = protocol::composite_background(image, background_color);
         }
         image
     }

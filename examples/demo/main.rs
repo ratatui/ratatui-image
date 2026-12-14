@@ -25,7 +25,7 @@ use ratatui::{
 };
 use ratatui_image::{
     Image, Resize, StatefulImage,
-    picker::{Capability, Picker, cap_parser::QueryStdioOptions},
+    picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions},
     protocol::{Protocol, StatefulProtocol},
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
@@ -92,13 +92,22 @@ impl App {
         };
         let image_source = image::ImageReader::open(image).unwrap().decode().unwrap();
 
-        let (picker, caps) = Picker::from_query_stdio_with_options(QueryStdioOptions {
-            // Query everything so that this is tested in demo and CI, but it's not used in the
-            // demo.
+        let (mut picker, caps) = Picker::from_query_stdio_with_options(QueryStdioOptions {
+            // Query everything so that this is tested in demo and CI.
             terminal_background_color_osc: true,
             ..Default::default()
         })
         .unwrap();
+
+        // Sixel only has binary transparency, so the images look better when composited onto the
+        // background. The demo draws the images directly on the terminal's background.
+        if picker.protocol_type() == ProtocolType::Sixel {
+            for cap in &caps {
+                if let Capability::Background(r, g, b) = *cap {
+                    picker.set_background_color(Some((r, g, b)));
+                }
+            }
+        }
 
         let image_static = picker
             .new_protocol(image_source.clone(), size(), Resize::Fit(None))
