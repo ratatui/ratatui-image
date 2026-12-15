@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.2](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.1...v13.0.0-rc.2) - 2026-12-15
+
+### Added
+
+- [**breaking**] don't erase behind sixel and iTerm2 images that have no alpha channel
+- [**breaking**] remove Picker::set_protocol_type and ProtocolType::next, add Picker::to_halfblocks
+- [**breaking**] Picker::set_background_color takes an RGB tuple
+- [**breaking**] Picker stores KittyConfig instead of capabilities
+
+### Fixed
+
+- blacklist Kitty in Zellij by XTVERSION
+- blacklist Kitty in iTerm2 by XTVERSION, mark Konsole unsupported in README
+
+### Other
+
+- explain QueryStdioOptions::blacklist_protocols
+- point to the capabilities and to the background color setter
+
 ### Added
 
 - `Picker::to_halfblocks`: a copy of the picker that uses halfblocks, with the detected font size
