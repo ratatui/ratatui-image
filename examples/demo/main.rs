@@ -351,13 +351,18 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(left_chunks[0]);
 
+    let chunks_left_bottom = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(left_chunks[1]);
+
     let block_left_top = block("Fixed");
-    let area = block_left_top.inner(chunks_left_top[0]);
+    let area = block_left_top.inner(chunks_left_top[1]);
     f.render_widget(
         paragraph(app.background.as_str()).style(Color::Yellow),
         area,
     );
-    f.render_widget(block_left_top, chunks_left_top[0]);
+    f.render_widget(block_left_top, chunks_left_top[1]);
     if app.show_images != ShowImages::Resized {
         // Let it be surrounded by styled text.
         let area = Rect {
@@ -380,30 +385,25 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
     }
 
     let block_middle_top = block("Sliced");
-    let area = block_middle_top.inner(chunks_left_top[1]);
+    let area = block_middle_top.inner(chunks_left_bottom[1]);
     app.image_sliced_viewport = Some(area.into());
     f.render_widget(
         paragraph(app.background.as_str()).style(Color::LightBlue),
         area,
     );
-    f.render_widget(block_middle_top, chunks_left_top[1]);
+    f.render_widget(block_middle_top, chunks_left_bottom[1]);
     if app.show_images != ShowImages::Resized {
         let (pos, _, _) = app.image_sliced_position;
         let image = SlicedImage::new(&app.image_sliced, pos);
         f.render_widget(image, area);
     }
 
-    let chunks_left_bottom = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(left_chunks[1]);
-
-    app.render_resized_image(f, Resize::Crop(None), chunks_left_bottom[0]);
-    app.render_resized_image(f, Resize::Scale(None), chunks_left_bottom[1]);
+    app.render_resized_image(f, Resize::Scale(None), chunks_left_bottom[0]);
+    app.render_resized_image(f, Resize::Crop(None), right_chunks[1]);
     app.render_resized_image(f, Resize::Fit(None), right_chunks[0]);
 
     let block_right_bottom = block("Help");
-    let area = block_right_bottom.inner(right_chunks[1]);
+    let area = block_right_bottom.inner(chunks_left_top[0]);
     f.render_widget(
         paragraph(vec![
             Line::from(format!(
@@ -446,7 +446,7 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
         ]),
         area,
     );
-    f.render_widget(block_right_bottom, right_chunks[1]);
+    f.render_widget(block_right_bottom, chunks_left_top[0]);
 }
 
 fn paragraph<'a, T: Into<Text<'a>>>(str: T) -> Paragraph<'a> {
