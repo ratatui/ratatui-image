@@ -58,19 +58,36 @@ impl Halfblocks {
     }
 
     /// Specialized render for [`crate::sliced::SlicedImage`].
+    ///
+    /// Renders the rows and columns that remain after skipping/dropping the given counts of rows
+    /// at the top/bottom and columns at the left/right.
     pub(crate) fn render_with_skip(
         &self,
         area: Rect,
         buf: &mut Buffer,
         skip_line_count: usize,
         drop_line_count: usize,
+        skip_col_count: usize,
+        drop_col_count: usize,
     ) {
-        let start = self.size.width as usize * skip_line_count;
-        let end = start
-            + self.size.width as usize
-                * (self.size.height as usize - skip_line_count - drop_line_count);
-        let hbs = &self.data[start..end];
-        self.render_halfblocks(hbs, area, buf);
+        let width = self.size.width as usize;
+        let height = self.size.height as usize;
+        let cols = width.saturating_sub(skip_col_count + drop_col_count);
+        let rows = height.saturating_sub(skip_line_count + drop_line_count);
+        for row in 0..rows {
+            let start = (skip_line_count + row) * width + skip_col_count;
+            let Some(hbs) = self.data.get(start..start + cols) else {
+                break;
+            };
+            for (col, hb) in hbs.iter().enumerate() {
+                if col >= area.width as usize || row >= area.height as usize {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((area.x + col as u16, area.y + row as u16)) {
+                    hb.set_cell(cell);
+                }
+            }
+        }
     }
 
     fn render_halfblocks(&self, hbs: &[HalfBlock], area: Rect, buf: &mut Buffer) {

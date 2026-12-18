@@ -486,18 +486,36 @@ impl Picker {
         size: Size,
         resize: Resize,
     ) -> Result<Protocol> {
+        let (image, area) = self.resize_to_area(image, size, resize);
+        self.new_protocol_raw(image, area)
+    }
+
+    /// Resizes the image as [`Picker::new_protocol`] does, returning the image together with the
+    /// area it occupies, in cells.
+    pub(crate) fn resize_to_area(
+        &self,
+        image: DynamicImage,
+        size: Size,
+        resize: Resize,
+    ) -> (DynamicImage, Size) {
         let desired =
             Resize::round_pixel_size_to_cells(image.width(), image.height(), self.font_size);
-        let (image, area) =
-            match resize.needs_resize(&image, Some(desired), self.font_size, None, size, false) {
-                Some(area) => {
-                    let image = resize.resize(&image, self.font_size, area, self.background_color);
-                    (image, area)
-                }
-                None => (image, desired),
-            };
+        match resize.needs_resize(&image, Some(desired), self.font_size, None, size, false) {
+            Some(area) => {
+                let image = resize.resize(&image, self.font_size, area, self.background_color);
+                (image, area)
+            }
+            None => (image, desired),
+        }
+    }
 
-        self.new_protocol_raw(image, area)
+    /// Composites the image onto the background color, if any.
+    pub(crate) fn composite(&self, image: DynamicImage) -> DynamicImage {
+        composite_background(image, self.background_color)
+    }
+
+    pub(crate) fn clear_mode(&self) -> ClearArea {
+        self.clear_area
     }
 
     /// Returns a new *stateful* protocol for [`crate::StatefulImage`] widgets.

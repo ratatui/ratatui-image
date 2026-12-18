@@ -28,7 +28,8 @@ pub mod iterm2;
 pub mod kitty;
 pub mod sixel;
 
-const UNIT_WIDTH: CellDiffOption = CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap());
+pub(crate) const UNIT_WIDTH: CellDiffOption =
+    CellDiffOption::ForcedWidth(NonZeroU16::new(1).unwrap());
 
 pub(crate) trait ProtocolTrait: Send + Sync {
     /// Render the currently resized and encoded data to the buffer.

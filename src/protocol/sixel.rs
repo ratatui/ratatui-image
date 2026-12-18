@@ -6,6 +6,8 @@
 //! [`icy_sixel`]: https://github.com/mkrueger/icy_sixel
 //! [supports]: https://arewesixelyet.com
 //! [Sixel]: https://en.wikipedia.org/wiki/Sixel
+use std::fmt::Write as _;
+
 use icy_sixel::{EncodeOptions, sixel_encode};
 use image::DynamicImage;
 use ratatui::{
@@ -32,6 +34,7 @@ pub struct Sixel {
     pub(crate) clear_mode: ClearArea,
     /// Whether the data begins with the sequences that erase the cells behind the image, which is
     /// `clear_mode` resolved for the encoded image.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) clears_area: bool,
 }
 
@@ -65,13 +68,16 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear: bool) -> Result<
     let (w, h) = (img.width(), img.height());
     let img_rgba8 = img.to_rgba8();
     let bytes = img_rgba8.as_raw();
-    let (start, escape, end) = tmux_start_escape_end(is_tmux);
-
-    let width = size.width;
-    let height = size.height;
-
     let sixel_data = sixel_encode(bytes, w as usize, h as usize, &EncodeOptions::default())
         .map_err(|err| Errors::Sixel(format!("sixel encoding error: {err}")))?;
+
+    Ok(wrap(&sixel_data, size, is_tmux, clear))
+}
+
+/// Wraps a sixel sequence for output: erases the `size` area behind it if `clear`, and wraps
+/// everything in the tmux passthrough if `is_tmux`.
+pub(crate) fn wrap(sixel_data: &str, size: Size, is_tmux: bool, clear: bool) -> String {
+    let (start, escape, end) = tmux_start_escape_end(is_tmux);
 
     let mut data = String::new();
     if is_tmux {
@@ -89,18 +95,18 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear: bool) -> Result<
         // doubled escapes.
         data.push_str(start);
         if clear {
-            clear_area(&mut data, escape, width, height);
+            clear_area(&mut data, escape, size.width, size.height);
         }
         data.push_str(&sixel_data);
         data.push_str(end);
     } else {
         if clear {
-            clear_area(&mut data, escape, width, height);
+            clear_area(&mut data, escape, size.width, size.height);
         }
-        data.push_str(&sixel_data);
+        data.push_str(sixel_data);
     }
 
-    Ok(data)
+    data
 }
 
 impl ProtocolTrait for Sixel {
@@ -119,8 +125,17 @@ impl ProtocolTrait for Sixel {
 }
 
 pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
+    // ratatui's backends skip moving the cursor to a cell that directly follows the previously
+    // written one, assuming the cursor already is there. But a terminal leaves the cursor
+    // somewhere else after a sixel, and the cell to the right of the first cell is not skipped
+    // when the image is only one column wide (or cropped to be), so that cell would be written at
+    // the wrong position and its old content would not be replaced. Therefore, put the cursor
+    // where ratatui expects it to be after the first cell.
+    let mut symbol = String::with_capacity(data.len() + 16);
+    symbol.push_str(data);
+    let _ = write!(symbol, "\x1b[{};{}H", area.y + 1, area.x + 2);
     buf.cell_mut(Into::<Position>::into(area))
-        .map(|cell| cell.set_symbol(data).set_diff_option(UNIT_WIDTH));
+        .map(|cell| cell.set_symbol(&symbol).set_diff_option(UNIT_WIDTH));
 
     let mut skip_first = false;
 

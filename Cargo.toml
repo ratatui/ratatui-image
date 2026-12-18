@@ -26,7 +26,8 @@ chafa-static = ["dep:pkg-config"]
 
 [dependencies]
 image = { version = "^0.25.6", default-features = false, features = ["png"] }
-icy_sixel = { version = "^0.5.0" }
+self_cell = "1.2.2"
+icy_sixel = { package = "icy_sixel_indexed", version = "0.7.0" }
 serde = { version = "^1.0", optional = true, features = ["derive"] }
 base64-simd = { version = "0.8" }
 # Kitty graphics transmission compression (`o=z`), which the protocol
@@ -35,7 +36,6 @@ base64-simd = { version = "0.8" }
 flate2 = { version = "^1.0" }
 rand = { version = "0.10.4" }
 ratatui = { version = "^0.30.1", default-features = false, features = [] }
-self_cell = "1.2.2"
 thiserror = { version = "2.0.21" }
 tokio = { version = "1.45.1", default-features = false, optional = true, features = ["sync"]}
 
@@ -72,6 +72,10 @@ required-features = ["crossterm", "tokio"]
 
 [[example]]
 name = "sliced"
+required-features = ["crossterm"]
+
+[[example]]
+name = "grid"
 required-features = ["crossterm"]
 
 [build-dependencies]

@@ -115,6 +115,16 @@ a desired columns+rows bound, and so on.
   The resizing and encoding is blocking, and since it happens at render-time, it should always
   be offloaded to another thread or async task, to keep the UI responsive (see
   `examples/thread.rs` and `examples/tokio.rs` on how to use [`thread::ThreadProtocol`]).
+* The [`sliced::SlicedImage`] widget can be partially scrolled out of view at the top and bottom.
+  It is as fast as a regular [`Image`] for most protocols, since it slices the already encoded
+  data (or relies on the protocol's own slicing, like Kitty's).
+  It can not be cut off at the left and right.
+* The [`grid::GridImage`] widget can be cut off at any side, so it can also scroll horizontally.
+  The price is that it is slower and uses more memory than [`sliced::SlicedImage`], except
+  with Kitty, where both work the same way. Sixel is re-encoded for every visible region,
+  and iTerm2 is split into one image per cell. Prefer [`sliced::SlicedImage`] if vertical
+  scrolling is enough. [`grid::GridOptions::sliced_when_uncropped`] makes it keep both, to be as
+  fast as [`sliced::SlicedImage`] while not cut off at the sides, for even more memory.
 
 ## Examples
 
@@ -123,7 +133,8 @@ a desired columns+rows bound, and so on.
   blocking the UI thread.
 * `examples/tokio.rs` same as `thread.rs` but with tokio.
 * `examples/sliced.rs` shows how to use an image that can have "rows" or "horizontal slices"
-  partially hidden with any protocol.
+  for vertical scrolling, partially hidden at the top and bottom.
+* `examples/grid.rs` is the same, but with an image that can be cut off at any side.
 
 The lib also includes a binary that renders an image file, but it is focused on testing.
 

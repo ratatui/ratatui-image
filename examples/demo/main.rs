@@ -25,6 +25,7 @@ use ratatui::{
 };
 use ratatui_image::{
     Image, Resize, StatefulImage,
+    grid::{GridImage, GridOptions, GridProtocol},
     picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions},
     protocol::{Protocol, StatefulProtocol},
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
@@ -70,6 +71,9 @@ struct App {
     image_crop_state: StatefulProtocol,
     image_scale_state: StatefulProtocol,
     image_sliced: SlicedProtocol,
+    image_grid: GridProtocol,
+    /// Whether to show the grid image, which can be cut off at any side, instead of the sliced.
+    use_grid: bool,
     image_sliced_position: (SignedPosition, bool, bool), // (x,y, is_moving_rightwards, is_animating)
     image_sliced_viewport: Option<Size>,
 }
@@ -117,6 +121,15 @@ impl App {
         let image_scale_state = picker.new_resize_protocol(image_source.clone());
 
         let image_sliced = SlicedProtocol::new(&picker, image_source.clone(), None).unwrap();
+        // The grid image keeps a sliced one too, which is used while the image is not cut off at
+        // the sides, so it is as fast as the sliced image when it only scrolls vertically.
+        let image_grid = GridProtocol::new_with_options(
+            &picker,
+            image_source.clone(),
+            None,
+            GridOptions::new().sliced_when_uncropped(true),
+        )
+        .unwrap();
 
         let mut background = String::new();
 
@@ -137,8 +150,10 @@ impl App {
         }
 
         let image_sliced_position = (
+            // Starts cut off on the left and at the top, to demonstrate that (also in the screenshot
+            // tests).
             SignedPosition {
-                x: 0,
+                x: -((image_sliced.size().width / 2) as i16),
                 y: -((image_sliced.size().height / 2) as i16),
             },
             true,
@@ -163,6 +178,8 @@ impl App {
             image_crop_state,
             image_scale_state,
             image_sliced,
+            image_grid,
+            use_grid: true,
             image_sliced_position,
             image_sliced_viewport: None,
         }
@@ -211,8 +228,9 @@ impl App {
                 }
             }
             'h' => {
+                // The image can leave the block on the left, until one column is left.
                 let (pos, _, _) = &mut self.image_sliced_position;
-                if pos.x > 0 {
+                if pos.x > -(self.image_sliced.size().width.saturating_sub(1) as i16) {
                     pos.x -= 1;
                 }
             }
@@ -233,19 +251,19 @@ impl App {
                 }
             }
             'l' => {
+                // The image can leave the block on the right, until one column is left.
                 let (pos, _, _) = &mut self.image_sliced_position;
                 if let Some(viewport) = self.image_sliced_viewport
-                    && pos.x
-                        < (viewport
-                            .width
-                            .saturating_sub(self.image_sliced.size().width)
-                            as i16)
+                    && pos.x < viewport.width.saturating_sub(1) as i16
                 {
                     pos.x += 1;
                 }
             }
             'a' => {
                 self.image_sliced_position.2 = !self.image_sliced_position.2;
+            }
+            'g' => {
+                self.use_grid = !self.use_grid;
             }
             _ => {
                 return false;
@@ -264,6 +282,13 @@ impl App {
         self.image_scale_state = self.picker.new_resize_protocol(self.image_source.clone());
         self.image_sliced =
             SlicedProtocol::new(&self.picker, self.image_source.clone(), None).unwrap();
+        self.image_grid = GridProtocol::new_with_options(
+            &self.picker,
+            self.image_source.clone(),
+            None,
+            GridOptions::new().sliced_when_uncropped(true),
+        )
+        .unwrap();
     }
 
     pub fn on_tick(&mut self) -> bool {
@@ -284,28 +309,20 @@ impl App {
                     pos.y = -(self.image_sliced.size().height as i16);
                 }
 
+                // Bounce between having only the last and only the first column inside of the
+                // viewport, to show the image being cut off on both sides.
+                let min_x = -(self.image_sliced.size().width.saturating_sub(1) as i16);
+                let max_x = viewport.width.saturating_sub(1) as i16;
                 if *is_moving_rightwards {
-                    if pos.x
-                        >= viewport
-                            .width
-                            .saturating_sub(self.image_sliced.size().width)
-                            as i16
-                    {
-                        pos.x = viewport
-                            .width
-                            .saturating_sub(self.image_sliced.size().width)
-                            as i16;
+                    if pos.x >= max_x {
                         *is_moving_rightwards = false;
                     } else {
                         pos.x += 1;
                     }
+                } else if pos.x <= min_x {
+                    *is_moving_rightwards = true;
                 } else {
-                    if pos.x > 0 {
-                        pos.x -= 1;
-                    }
-                    if pos.x == 0 {
-                        *is_moving_rightwards = true;
-                    }
+                    pos.x -= 1;
                 }
                 return true;
             }
@@ -384,7 +401,11 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
         }
     }
 
-    let block_middle_top = block("Sliced");
+    let block_middle_top = block(if app.use_grid {
+        "Grid (g: switch to Sliced)"
+    } else {
+        "Sliced (g: switch to Grid)"
+    });
     let area = block_middle_top.inner(chunks_left_bottom[1]);
     app.image_sliced_viewport = Some(area.into());
     f.render_widget(
@@ -394,8 +415,14 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
     f.render_widget(block_middle_top, chunks_left_bottom[1]);
     if app.show_images != ShowImages::Resized {
         let (pos, _, _) = app.image_sliced_position;
-        let image = SlicedImage::new(&app.image_sliced, pos);
-        f.render_widget(image, area);
+        if app.use_grid {
+            f.render_widget(GridImage::new(&app.image_grid, pos), area);
+        } else {
+            // Sliced can only be cut off at the top and bottom, so it stays within the block.
+            let max_x = area.width.saturating_sub(app.image_sliced.size().width) as i16;
+            let pos = SignedPosition::from((pos.x.clamp(0, max_x), pos.y));
+            f.render_widget(SlicedImage::new(&app.image_sliced, pos), area);
+        }
     }
 
     app.render_resized_image(f, Resize::Scale(None), chunks_left_bottom[0]);
@@ -441,6 +468,7 @@ fn ui(f: &mut Frame<'_>, app: &mut App) {
                 Span::from("a").green(),
                 Span::from(": toggle animation"),
             ]),
+            Line::from(vec![Span::from("g").green(), Span::from(": sliced/grid")]),
             Line::from(vec![Span::from("Caps").green(), Span::from(":")]),
             Line::from(vec![Span::from(format!("{:?}", app.caps))]),
         ]),

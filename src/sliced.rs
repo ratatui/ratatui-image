@@ -15,6 +15,9 @@ use ratatui::{
 /// An image "sliced" into rows for partially displaying, for example in vertical scrolling.
 ///
 /// Uses a specialized [`SlicedProtocol`] with specialized operations based on the protocol.
+///
+/// This can only be cut off at the top and bottom. See [`crate::grid::GridImage`] for an image that
+/// can be cut off at any side, which is slower and uses more memory (except with Kitty).
 pub struct SlicedImage<'a> {
     sliced_protocol: &'a SlicedProtocol,
     position: SignedPosition,
@@ -99,30 +102,8 @@ impl Widget for SlicedImage<'_> {
                 .saturating_sub((skip_line_count + drop_line_count) as u16),
         );
 
-        match &self.sliced_protocol {
-            SlicedProtocol::Kitty(kitty) => {
-                kitty.render_with_skip(image_area, buf, skip_line_count);
-            }
-            SlicedProtocol::Sliced(slices) => {
-                let mut image_area = image_area;
-                image_area.height = 1;
-                for slice in slices
-                    .iter()
-                    .skip(skip_line_count)
-                    .take(slices.len().saturating_sub(drop_line_count))
-                {
-                    slice.render(image_area, buf);
-                    image_area.y += 1;
-                }
-            }
-            SlicedProtocol::Sixel(sliced_sixel) => {
-                let sliced = sliced_sixel.borrow_dependent();
-                sliced.render(image_area, buf, skip_line_count, drop_line_count);
-            }
-            SlicedProtocol::Halfblocks(halfblocks) => {
-                halfblocks.render_with_skip(image_area, buf, skip_line_count, drop_line_count);
-            }
-        }
+        self.sliced_protocol
+            .render_cropped(image_area, buf, skip_line_count, drop_line_count);
     }
 }
 
@@ -217,6 +198,45 @@ impl SlicedProtocol {
                     .collect::<Result<Vec<Protocol>, Errors>>()?;
 
                 Ok(SlicedProtocol::Sliced(rows))
+            }
+        }
+    }
+
+    /// Render what is left of the image after cutting off the given number of rows at the top and
+    /// bottom, into `image_area`, which has that size already.
+    pub(crate) fn render_cropped(
+        &self,
+        image_area: Rect,
+        buf: &mut ratatui::prelude::Buffer,
+        skip_line_count: usize,
+        drop_line_count: usize,
+    ) {
+        match self {
+            SlicedProtocol::Kitty(kitty) => {
+                kitty.render_with_skip(image_area, buf, skip_line_count, 0);
+            }
+            SlicedProtocol::Sliced(slices) => {
+                let height = usize::from(image_area.height);
+                let mut image_area = image_area;
+                image_area.height = 1;
+                for slice in slices.iter().skip(skip_line_count).take(height) {
+                    slice.render(image_area, buf);
+                    image_area.y += 1;
+                }
+            }
+            SlicedProtocol::Sixel(sliced_sixel) => {
+                let sliced = sliced_sixel.borrow_dependent();
+                sliced.render(image_area, buf, skip_line_count, drop_line_count);
+            }
+            SlicedProtocol::Halfblocks(halfblocks) => {
+                halfblocks.render_with_skip(
+                    image_area,
+                    buf,
+                    skip_line_count,
+                    drop_line_count,
+                    0,
+                    0,
+                );
             }
         }
     }
@@ -567,6 +587,29 @@ mod sixel_slice {
 
                 let sliced_sixel_data = sliced_sixel.borrow_dependent();
                 let sliced = sliced_sixel_data.to_sequence(0, 0, size.height, size.width);
+                // The encoder gives the exact pixel height in the raster attributes, while
+                // slicing always gives whole bands. Terminals draw the same either way.
+                let normalize = |sequence: &str| {
+                    // Remove the digits of Pv, after the third `;` of the raster attributes.
+                    let Some(quote) = sequence.find('"') else {
+                        return sequence.to_owned();
+                    };
+                    let rest = &sequence[quote..];
+                    let pv_start = rest
+                        .match_indices(';')
+                        .nth(2)
+                        .map_or(rest.len(), |(i, _)| i + 1);
+                    let pv_len = rest[pv_start..]
+                        .find(|c: char| !c.is_ascii_digit())
+                        .unwrap_or(rest.len() - pv_start);
+                    format!(
+                        "{}{}{}",
+                        &sequence[..quote],
+                        &rest[..pv_start],
+                        &rest[pv_start + pv_len..]
+                    )
+                };
+                let (sliced, source) = (normalize(&sliced), normalize(&source));
                 if sliced != source {
                     let mut surrounding = String::new();
                     for (i, char) in source.chars().enumerate() {

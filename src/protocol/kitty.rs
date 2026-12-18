@@ -135,7 +135,13 @@ impl Kitty {
     }
 
     /// Only for SlicedImage
-    pub(crate) fn render_with_skip(&self, area: Rect, buf: &mut Buffer, skip_line_count: usize) {
+    pub(crate) fn render_with_skip(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        skip_line_count: usize,
+        skip_col_count: usize,
+    ) {
         // Transmit only once. This is why self is mut.
         let seq = self.proto_state.make_transmit();
 
@@ -146,6 +152,7 @@ impl Kitty {
             &self.proto_state.id,
             seq,
             skip_line_count,
+            skip_col_count,
         );
     }
 }
@@ -155,7 +162,7 @@ impl ProtocolTrait for Kitty {
         // Transmit only once, track at this point via the AtomicBool in proto_state.
         let seq = self.proto_state.make_transmit();
 
-        render(area, self.size, buf, &self.proto_state.id, seq, 0);
+        render(area, self.size, buf, &self.proto_state.id, seq, 0, 0);
     }
 
     fn size(&self) -> Size {
@@ -185,7 +192,7 @@ impl ProtocolTrait for StatefulKitty {
         // Transmit only once. This is why self is mut.
         let seq = self.proto_state.make_transmit();
 
-        render(area, self.size, buf, &self.proto_state.id, seq, 0);
+        render(area, self.size, buf, &self.proto_state.id, seq, 0, 0);
     }
 
     fn size(&self) -> Size {
@@ -208,12 +215,14 @@ fn render(
     (_, fg, id_extra): &(u32, Color, u16),
     mut seq: Option<&str>,
     skip_line_count: usize,
+    skip_col_count: usize,
 ) {
     // A position past the end of the diacritic table cannot be encoded, so
     // those cells are left undrawn rather than shown at the wrong offset.
     // Columns need this as much as rows now that each one is explicit.
     let max = DIACRITICS.len() as u16;
-    let width = area.width.min(size.width).min(max);
+    let skip_col = skip_col_count as u16;
+    let width = area.width.min(size.width).min(max.saturating_sub(skip_col));
     let height = area.height.min(size.height).min(max);
 
     let mut symbol = String::with_capacity(64);
@@ -236,7 +245,7 @@ fn render(
             symbol.push(PLACEHOLDER);
             if x == 0 {
                 symbol.push(diacritic(row));
-                symbol.push(diacritic(x));
+                symbol.push(diacritic(x + skip_col));
                 symbol.push(diacritic(*id_extra));
             }
 
@@ -856,6 +865,7 @@ mod tests {
             &id_state(0x0102_0304),
             None,
             0,
+            0,
         );
 
         for y in 0..3 {
@@ -873,6 +883,27 @@ mod tests {
         }
     }
 
+    /// Cropping columns on the left starts the first cell at that column.
+    #[test]
+    fn skipped_columns_offset_the_stated_column() {
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buf = Buffer::empty(area);
+        render(
+            area,
+            Size::new(5, 2),
+            &mut buf,
+            &id_state(0x0102_0304),
+            None,
+            1,
+            3,
+        );
+        assert_eq!(
+            marks(&buf, 0, 0),
+            vec![diacritic(1), diacritic(3), diacritic(1)]
+        );
+        assert!(marks(&buf, 1, 0).is_empty());
+    }
+
     /// The id's low three bytes are the foreground colour. Carrying it as a
     /// cell attribute rather than an escape inside one cell's symbol is what
     /// lets it survive being re-emitted cell by cell.
@@ -886,6 +917,7 @@ mod tests {
             &mut buf,
             &id_state(0x00AA_BBCC),
             None,
+            0,
             0,
         );
 
@@ -906,6 +938,7 @@ mod tests {
             &mut buf,
             &id_state(1),
             Some("<TRANSMIT>"),
+            0,
             0,
         );
 
@@ -928,7 +961,15 @@ mod tests {
         let over = DIACRITICS.len() as u16 + 4;
         let area = Rect::new(0, 0, over, over);
         let mut buf = Buffer::empty(area);
-        render(area, Size::new(over, over), &mut buf, &id_state(1), None, 0);
+        render(
+            area,
+            Size::new(over, over),
+            &mut buf,
+            &id_state(1),
+            None,
+            0,
+            0,
+        );
 
         let last = DIACRITICS.len() as u16 - 1;
         assert_eq!(buf[(last, 0)].symbol().chars().next(), Some(PLACEHOLDER));
@@ -952,7 +993,7 @@ mod tests {
     fn skip_line_count_offsets_the_row_diacritic() {
         let area = Rect::new(0, 0, 1, 2);
         let mut buf = Buffer::empty(area);
-        render(area, Size::new(1, 2), &mut buf, &id_state(1), None, 5);
+        render(area, Size::new(1, 2), &mut buf, &id_state(1), None, 5, 0);
 
         assert_eq!(marks(&buf, 0, 0)[0], diacritic(5));
         assert_eq!(marks(&buf, 0, 1)[0], diacritic(6));
