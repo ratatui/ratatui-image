@@ -92,7 +92,9 @@ impl Widget for SlicedImage<'_> {
         let image_area = Rect::new(
             area.x + x.min(area.width),
             area.y + y.min(area.height),
-            (x + size.width).min(area.width) - x,
+            (x.saturating_add(size.width))
+                .min(area.width)
+                .saturating_sub(x),
             size.height
                 .saturating_sub((skip_line_count + drop_line_count) as u16),
         );
@@ -883,5 +885,29 @@ mod tests {
         for row in &rows {
             assert_eq!(row.height(), 2);
         }
+    }
+
+    #[test]
+    fn render_past_the_right_edge_does_not_overflow() {
+        // Regression test for #266: with the image's x offset past the
+        // area's right edge and vertical overlap intact, the width
+        // computation in `SlicedImage::render` subtracted with overflow.
+        let mut img = image::RgbaImage::new(4, 8);
+        for y in 0..8u32 {
+            for x in 0..4u32 {
+                img.put_pixel(x, y, image::Rgba([(x * 64) as u8, (y * 64) as u8, 0, 255]));
+            }
+        }
+        let dyn_img = DynamicImage::ImageRgba8(img);
+        let halfblocks =
+            crate::protocol::halfblocks::Halfblocks::new(dyn_img, Size::new(4, 4)).unwrap();
+        let protocol = SlicedProtocol::Halfblocks(halfblocks);
+        let area = ratatui::layout::Rect::new(0, 0, 10, 5);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let sliced = SlicedImage {
+            sliced_protocol: &protocol,
+            position: SignedPosition { x: 50, y: 0 },
+        };
+        <SlicedImage as ratatui::widgets::Widget>::render(sliced, area, &mut buf);
     }
 }
