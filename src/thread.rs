@@ -50,8 +50,45 @@ pub struct ResizeResponse {
 
 /// The state for a threaded [`crate::StatefulImage`].
 ///
-/// Has `inner` [StatefulProtocol] and sents requests through the mspc channel to do the
+/// Has an inner [StatefulProtocol] and sends requests through the mspc channel to do the
 /// `resize_encode()` work.
+///
+/// ```rust
+/// # #[cfg(not(feature = "tokio"))]
+/// # {
+/// # use std::{sync::mpsc, thread};
+/// # use ratatui_image::{
+/// #     StatefulImage,
+/// #     picker::Picker,
+/// #     thread::{ResizeRequest, ThreadProtocol},
+/// # };
+/// # let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))?;
+/// # let picker = Picker::halfblocks();
+/// # let dyn_img = image::ImageReader::open("./assets/NixOS.png")?.decode()?;
+/// // Worker thread: receives requests, does the blocking resize+encode, sends the response back.
+/// let (tx_worker, rx_worker) = mpsc::channel::<ResizeRequest>();
+/// let (tx_main, rx_main) = mpsc::channel();
+/// thread::spawn(move || {
+///     while let Ok(request) = rx_worker.recv() {
+///         let _ = tx_main.send(request.resize_encode());
+///     }
+/// });
+///
+/// let mut state = ThreadProtocol::new(tx_worker, Some(picker.new_resize_protocol(dyn_img)));
+///
+/// // This would be your typical `loop {` in a real app:
+/// // Apply completed responses, if any.
+/// while let Ok(response) = rx_main.try_recv() {
+///     state.update_resized_protocol(response?);
+/// }
+/// terminal.draw(|f| {
+///     // If a resize is needed, this sends a request and returns without blocking. Nothing is
+///     // drawn until the response has been applied, in some later iteration of the loop.
+///     f.render_stateful_widget(StatefulImage::default(), f.area(), &mut state);
+/// })?;
+/// # }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub struct ThreadProtocol {
     inner: Option<StatefulProtocol>,
     tx: Sender<ResizeRequest>,

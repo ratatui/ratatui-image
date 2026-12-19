@@ -24,19 +24,15 @@
 [ratatui] is an immediate-mode TUI library.
 ratatui-image tackles 3 general problems when rendering images with an immediate-mode TUI:
 
-**Query the terminal for available graphics protocols**
+**Query the terminal for available graphics protocols and font-size**
 
 Some terminals may implement one or more graphics protocols, such as Sixels, or the iTerm2 or
 Kitty graphics protocols.
 Fallback to "halfblocks" which uses some unicode half-block characters with fore- and
 background colors.
 
-**Query the terminal for the font-size in pixels.**
-
 If there is an actual graphics protocol available, it is necessary to know the font-size to
 be able to map the image pixels to character cell area.
-Query the terminal with some control sequences for either the font-size directly, or the
-window-size in pixels and derive the font-size together with row/column count.
 
 **Render the image by the means of the guessed protocol.**
 
@@ -46,6 +42,9 @@ Other protocols, like Kitty, are essentially stateful, but at least provide a wa
 an image that has been loaded, at a different or same position.
 Since we have the font-size in pixels, we can precisely map the characters/cells/rows-columns
 that will be covered by the image and skip drawing over the image.
+
+To cover the unique nuances of "render an image in a ratatui program", there are several widgets
+and state types available in this crate.
 
 ## Quick start
 ```rust
@@ -108,7 +107,7 @@ a desired columns+rows bound, and so on.
   widgets, so this factor is also important when chosing.
   What happens when the image does not fit into the render area can be controlled with
   [`Image::allow_clipping`].
-* The [StatefulImage] widget adapts to its render area at render-time. It can be set to fit,
+* The [`StatefulImage`] widget adapts to its render area at render-time. It can be set to fit,
   crop, or scale to the available render area.
   This means the widget must be stateful, i.e. use `render_stateful_widget` which takes a
   mutable state parameter.
@@ -125,6 +124,55 @@ a desired columns+rows bound, and so on.
   and iTerm2 is split into one image per cell. Prefer [`sliced::SlicedImage`] if vertical
   scrolling is enough. [`grid::GridOptions::sliced_when_uncropped`] makes it keep both, to be as
   fast as [`sliced::SlicedImage`] while not cut off at the sides, for even more memory.
+
+#### So which widget and state types should we use?
+
+```
+                                   ┌─────────────────────┐
+                                   │   React to dynamic  │
+                                   │ area during render? │
+                                   └──────────┬──────────┘
+                    ┌────────── no ───────────┴────────── yes ──────────┐
+                    ▼                                                   ▼
+          ┌────────────────────┐                                ┌────────────────┐
+          │ Partially scrolled │                                │ Allow blocking │
+          │    out of view?    │                                │ during render? │
+          └─────────┬──────────┘                                └───────┬────────┘
+       ┌──── no ────┴─── yes ────┐                            ┌── no ───┴ yes (bad)┐
+       │                         ▼                            │                    │
+       │               ┌───────────────────┐                  │                    │
+       │               │ Horizontally too? │                  │                    │
+       │               └─────────┬─────────┘                  │                    │
+       │                ┌── no ──┴── yes ──┐                  │                    │
+       ▼                ▼                  ▼                  ▼                    ▼
+  ┌──────────┐  ┌────────────────┐  ┌──────────────┐  ┌────────────────┐  ┌──────────────────┐
+  │  Image   │  │  SlicedImage   │  │  GridImage   │  │ StatefulImage  │  │  StatefulImage   │
+  │    +     │  │       +        │  │      +       │  │       +        │  │        +         │
+  │ Protocol │  │ SlicedProtocol │  │ GridProtocol │  │ ThreadProtocol │  │ StatefulProtocol │
+  └──────────┘  └────────────────┘  └──────────────┘  └────────────────┘  └──────────────────┘
+```
+
+Rules of thumb (not hard rules):
+* If the available area size is know, then [`Image`] + [`Protocol`] beats everything else in
+  terms of performance.
+  The image is encoded once, and it cannot possibly block rendering.
+* If you need to scroll / offset the image out of some viewport, and sometimes render only a
+  part of it, then [`sliced::SlicedImage`] or [`grid::GridImage`] are the solution.
+  There is a higher cost in encoding, and a slightly higher cost during rendering, but it's not
+  inherently blocking.
+* If you need to crop, fit, or scale the image to some area size that is only known when you
+  render the rest of TUI (dynamic layout, percentage sizes, etc.), then [`StatefulImage`] +
+  [`thread::ThreadProtocol`] is what you need.
+  When offloaded correctly, the TUI is not blocked at all. The cost is code complexity, and the
+  necessity of an impure "view / render" function (state mutation during render).
+  Alternatively, consider pre-adjusting the image size to some maximum, and then either accept
+  not displaying at all with insufficient space, or the sliced or grid variants.
+* [`StatefulImage`] + [`protocol::StatefulProtocol`] should almost always be **avoided**, unless
+  for some reason it is acceptable to block during render (which should be **never**), or unless
+  you are using it as a primitive for your own async handling to avoid blocking.
+* "Block during render" here means that *image encoding* is running on the thread that also
+  reads events, like keypresses. This means the TUI and the whole program "freezes up" during
+  some time, most likely in an unpredictable and frustrating way.
 
 ## Examples
 
@@ -150,11 +198,16 @@ The lib also includes a binary that renders an image file, but it is focused on 
 
 * `chafa-dyn` (default) to use the amazing [chafa](https://hpjansson.org/chafa/) library for
   rendering without image protocols. Dynamically link against libchafa.so at compile time.
-  Requires libchafa to be available at runtime in the same way.
+  Requires libchafa to be available at runtime in the same way, which is then something your
+  users must know.
 * `chafa-static` to statically link against libchafa.a at compile time. The library is embedded
-  in the binary.
+  in the binary. It is up to you to get a statically linked libchafa.a that matches your
+  program's static linking. See
+  `chafaMuslStatic` in [mdfried's flake](https://github.com/benjajaja/mdfried/blob/master/flake.nix)
+  to get an idea how complicated this is.
 * If you absolutely don't want to deal with libchafa, then you should use
-  `--no-default-features --features image-defaults,crossterm` or a variation thereof.
+  `--no-default-features --features image-defaults,crossterm`, or a variation thereof, which
+  will then render with [`protocol::halfblocks`].
 
 Note: The chafa features are mutually exclusive - enable only one at a time.
 There is *NO* compiler error for enabling both features at the same time, because some tools
