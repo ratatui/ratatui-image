@@ -673,7 +673,6 @@ fn blacklisted_by_terminal(
                 || name.starts_with("Konsole ")
                 || name.starts_with("contour ")
                 || name.starts_with("iTerm2 ")
-                || name.starts_with("Zellij")
             {
                 blacklist_protocols.push(ProtocolType::Kitty);
             }
