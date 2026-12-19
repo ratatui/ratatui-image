@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.3](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.2...v13.0.0-rc.3) - 2026-12-19
+
+### Added
+
+- *(kitty)* add delete_sequence to free an image's data in the terminal
+- GridImage/GridProtocol for images cut off at any side
+- *(demo)* rearrange panes into help/fixed/fit and scale/sliced/crop grid
+
+### Fixed
+
+- *(sliced)* prevent subtraction overflow when the image is past the right edge
+
+### Other
+
+- Update main docs, decision tree for picking types, thread example
+
 ## [13.0.0-rc.2](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.1...v13.0.0-rc.2) - 2026-12-15
 
 ### Added
