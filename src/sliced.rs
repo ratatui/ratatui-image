@@ -301,7 +301,7 @@ mod sixel_slice {
         picker::cap_parser::tmux_start_escape_end,
         protocol::{
             clear_area,
-            sixel::{self, Sixel},
+            sixel::{self, CursorRestore, Sixel},
         },
     };
 
@@ -318,6 +318,9 @@ mod sixel_slice {
         font_height: u16,
         is_tmux: bool,
         clears_area: bool,
+        /// The height of the whole image in pixels, from its raster attributes, or 0 if not known.
+        pixel_height: u32,
+        cursor: CursorRestore,
         dcs_prefix: &'a str,
         decgra_prefix: Option<&'a str>,
         color_defs: &'a str,
@@ -336,7 +339,24 @@ mod sixel_slice {
             }
 
             let data = self.to_sequence(skip_line_count, drop_line_count, area.width, area.height);
-            sixel::render(&data, area, buf);
+            let restore = self.cursor.restore(
+                self.pixel_height_of(skip_line_count, drop_line_count),
+                self.font_height,
+            );
+            sixel::render(&data, self.is_tmux, restore, area, buf);
+        }
+
+        /// The height in pixels of what is drawn after slicing. The last band of the image can be
+        /// shorter than 6 pixels.
+        fn pixel_height_of(&self, skip_line_count: usize, drop_line_count: usize) -> u32 {
+            let skip_bands = (skip_line_count * self.font_height as usize).div_ceil(6);
+            let bands = self.bands(skip_line_count, drop_line_count).len();
+            let top = skip_bands as u32 * 6;
+            let mut bottom = (skip_bands + bands) as u32 * 6;
+            if self.pixel_height > 0 {
+                bottom = bottom.min(self.pixel_height);
+            }
+            bottom.saturating_sub(top)
         }
 
         fn bands(&self, skip_line_count: usize, drop_line_count: usize) -> Vec<&str> {
@@ -418,7 +438,7 @@ mod sixel_slice {
                 let data = &s.data[dcs_start..];
                 let header_end = find_sixel_header_end(data, dcs_introducer_size);
                 let (header, body) = data.split_at(header_end);
-                let (dcs_prefix, decgra_prefix, color_defs) = parse_decgra(header);
+                let (dcs_prefix, decgra_prefix, color_defs, pixel_height) = parse_decgra(header);
                 let mut bands: Vec<&str> = body.split('-').collect();
                 bands.pop();
                 SlicedSixelData {
@@ -426,6 +446,8 @@ mod sixel_slice {
                     font_height,
                     is_tmux,
                     clears_area: s.clears_area,
+                    pixel_height,
+                    cursor: s.cursor,
                     dcs_prefix,
                     decgra_prefix,
                     color_defs,
@@ -439,11 +461,12 @@ mod sixel_slice {
     /// - `dcs_prefix`: everything up to but not including the DECGRA `"`
     /// - `decgra_prefix`: the DECGRA up to but not including the Pv field, e.g. `"1;1;100;`
     /// - `color_defs`: everything after the Pv digits (the palette entries)
+    /// - the value of Pv, the height of the image in pixels, or 0 if there is no DECGRA
     ///
-    /// Returns `(header, None, "")` when no DECGRA is present.
-    fn parse_decgra(header: &str) -> (&str, Option<&str>, &str) {
+    /// Returns `(header, None, "", 0)` when no DECGRA is present.
+    fn parse_decgra(header: &str) -> (&str, Option<&str>, &str, u32) {
         let Some(quote_pos) = header.find('"') else {
-            return (header, None, "");
+            return (header, None, "", 0);
         };
 
         // Count three semicolons inside the DECGRA to locate where Pv begins.
@@ -461,7 +484,7 @@ mod sixel_slice {
         }
 
         let Some(pv_offset) = pv_offset else {
-            return (header, None, "");
+            return (header, None, "", 0);
         };
 
         let pv_start = quote_pos + 1 + pv_offset;
@@ -474,6 +497,7 @@ mod sixel_slice {
             &header[..quote_pos],
             Some(&header[quote_pos..pv_start]),
             &header[pv_end..],
+            header[pv_start..pv_end].parse().unwrap_or(0),
         )
     }
 
@@ -555,6 +579,8 @@ mod sixel_slice {
                 data,
                 size: Size::default(),
                 is_tmux: false,
+                cursor: Default::default(),
+                restore: Default::default(),
                 clears_area: true,
                 clear_mode: ClearArea::default(),
             };

@@ -82,6 +82,10 @@ required-features = ["crossterm"]
 name = "kitty_delete"
 required-features = ["crossterm"]
 
+[[example]]
+name = "sixel_cursor_probe"
+required-features = ["crossterm"]
+
 [build-dependencies]
 pkg-config = { version = "0.3", optional = true }
 

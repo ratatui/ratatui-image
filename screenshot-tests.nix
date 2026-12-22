@@ -1,7 +1,16 @@
 { pkgs, src, self, system }:
 
 let
-  makeScreenshotTest = { terminal, terminalCommand, terminalPackages, setup ? null, xwayland ? false }: pkgs.testers.nixosTest {
+  # The sixel cursor probe, as a command to run in a terminal. It writes its report to a file,
+  # since the terminal closes when it exits.
+  probe = "${self.packages.${system}.sixel-cursor-probe}/bin/sixel_cursor_probe --out /tmp/sixel-probe";
+
+  # `runIn` makes the command that starts the terminal and runs a program in it.
+  #
+  # `expectSixel` is for terminals that are known to be used with sixel by the Picker. The sixel
+  # cursor probe skips terminals that use another protocol, so for these a skip is also a failure,
+  # which finds that sixel is no longer detected.
+  makeScreenshotTest = { terminal, runIn, terminalPackages, setup ? null, xwayland ? false, expectSixel ? false }: pkgs.testers.nixosTest {
     name = "ratatui-test-wayland-${terminal}";
 
     nodes.machine = { pkgs, ... }: {
@@ -72,7 +81,7 @@ let
           --setenv=RUST_BACKTRACE=full \
           ${if xwayland then "--setenv=DISPLAY=:0" else ""} \
           --working-directory=/tmp/test-assets \
-          -- ${terminalCommand}
+          -- ${runIn "${self.packages.${system}.demo}/bin/demo --tmp-demo-ready"}
       """)
 
       print("Waiting for /tmp/demo-ready...")
@@ -86,89 +95,111 @@ let
           machine.succeed("sleep 5")
           machine.screenshot("screenshot-${terminal}")
           print("Screenshot saved to test output directory as screenshot-${terminal}.png")
+
+      # Where this terminal leaves the cursor after a sixel. This is the same terminal, started
+      # again, since the probe needs its own stdin and stdout.
+      with subtest("sixel cursor probe"):
+        machine.succeed("pkill -x demo || true")
+        machine.succeed("rm -f /tmp/sixel-probe")
+        machine.succeed("""
+          systemd-run --uid=test --setenv=XDG_RUNTIME_DIR=/run/user/1000 \
+            --setenv=WAYLAND_DISPLAY=wayland-1 \
+            --setenv=LIBGL_ALWAYS_SOFTWARE=1 \
+            --setenv=QT_QPA_PLATFORM="wayland" \
+            ${if xwayland then "--setenv=DISPLAY=:0" else ""} \
+            --working-directory=/tmp/test-assets \
+            -- ${runIn probe}
+        """)
+        machine.wait_until_succeeds("test -s /tmp/sixel-probe", timeout=60)
+        report = machine.succeed("cat /tmp/sixel-probe")
+        print("SIXEL-PROBE-BEGIN " + "${terminal}" + "\n" + report + "SIXEL-PROBE-END")
+        assert "FAIL" not in report and "ERROR" not in report, "sixel cursor probe failed:\n" + report
+        ${if expectSixel then ''assert "CHECK PASS" in report, "expected sixel to be used:\n" + report'' else ""}
     '';
   };
 
   screenshotTests = {
     screenshot-test-foot = makeScreenshotTest {
       terminal = "foot";
-      terminalCommand = "foot ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "foot ${program}";
       terminalPackages = [ pkgs.foot ];
+      expectSixel = true;
     };
 
     screenshot-test-kitty = makeScreenshotTest {
       terminal = "kitty";
-      terminalCommand = "kitty ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "kitty ${program}";
       terminalPackages = [ pkgs.kitty ];
     };
 
     screenshot-test-wezterm = makeScreenshotTest {
       terminal = "wezterm";
-      terminalCommand = "wezterm start --always-new-process --cwd /tmp/test-assets -- ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "wezterm start --always-new-process --cwd /tmp/test-assets -- ${program}";
       terminalPackages = [ pkgs.wezterm ];
     };
 
     screenshot-test-ghostty = makeScreenshotTest {
       terminal = "ghostty";
-      terminalCommand = "ghostty -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "ghostty -e ${program}";
       terminalPackages = [ pkgs.ghostty ];
     };
 
     screenshot-test-mlterm = makeScreenshotTest {
       terminal = "mlterm";
-      terminalCommand = "mlterm -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "mlterm -e ${program}";
       terminalPackages = [ pkgs.mlterm ];
     };
 
     screenshot-test-rio = makeScreenshotTest {
       terminal = "rio";
-      terminalCommand = "rio -w /tmp/test-assets -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "rio -w /tmp/test-assets -e ${program}";
       terminalPackages = [ pkgs.rio ];
       setup = "mkdir -p /home/test/.config/rio && touch /home/test/.config/rio/config.toml"; # Skip welcome screen
     };
 
     screenshot-test-xterm-vt340 = makeScreenshotTest {
       terminal = "xterm-vt340";
-      terminalCommand = "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 16 -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
       terminalPackages = [ pkgs.xterm ];
       xwayland = true;
+      expectSixel = true;
     };
 
     screenshot-test-xterm = makeScreenshotTest {
       terminal = "xterm";
-      terminalCommand = "xterm -fa \"Noto Sans Mono\" -fs 16 -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "xterm -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
       terminalPackages = [ pkgs.xterm ];
       xwayland = true;
     };
 
     screenshot-test-blackbox = makeScreenshotTest {
       terminal = "blackbox";
-      terminalCommand = "blackbox-terminal -c \"${self.packages.${system}.demo}/bin/demo --tmp-demo-ready\"";
+      runIn = program: "blackbox-terminal -c \"${program}\"";
       terminalPackages = [ pkgs.blackbox-terminal ];
     };
 
     screenshot-test-xfce4-terminal = makeScreenshotTest {
       terminal = "xfce4-terminal";
-      terminalCommand = "xfce4-terminal -e \"${self.packages.${system}.demo}/bin/demo --tmp-demo-ready\"";
+      runIn = program: "xfce4-terminal -e \"${program}\"";
       terminalPackages = [ pkgs.xfce.xfce4-terminal ];
     };
 
     screenshot-test-contour = makeScreenshotTest {
       terminal = "contour";
       # This sleep is different: it's something about stdin not being ready immeadiately.
-      terminalCommand = "contour --working-directory /tmp/test-assets /run/current-system/sw/bin/bash -c \"sleep 1; ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready\"";
+      runIn = program: "contour --working-directory /tmp/test-assets /run/current-system/sw/bin/bash -c \"sleep 1; ${program}\"";
       terminalPackages = [ pkgs.contour ];
     };
 
     screenshot-test-alacritty = makeScreenshotTest {
       terminal = "alacritty";
-      terminalCommand = "alacritty -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "alacritty -e ${program}";
       terminalPackages = [ pkgs.alacritty ];
     };
 
     screenshot-test-konsole = makeScreenshotTest {
       terminal = "konsole";
-      terminalCommand = "konsole -e ${self.packages.${system}.demo}/bin/demo --tmp-demo-ready";
+      runIn = program: "konsole -e ${program}";
       terminalPackages = [ pkgs.kdePackages.konsole pkgs.kdePackages.qtwayland ];
     };
   };

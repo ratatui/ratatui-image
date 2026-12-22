@@ -15,7 +15,7 @@ use crate::{
         halfblocks::Halfblocks,
         iterm2::Iterm2,
         kitty::{Kitty, KittyOptions, StatefulKitty},
-        sixel::Sixel,
+        sixel::{CursorRestore, Sixel},
     },
 };
 use cap_parser::{Parser, QueryStdioOptions, Response};
@@ -128,6 +128,9 @@ pub struct Picker {
     kitty_config: KittyConfig,
     #[cfg_attr(feature = "serde", serde(default))]
     clear_area: ClearArea,
+    /// How a one-column sixel puts the cursor back, from the terminal's XTVERSION.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    sixel_cursor: CursorRestore,
 }
 
 /// Whether sixel and iTerm2 images erase the cells behind them first, see
@@ -272,6 +275,14 @@ impl Picker {
                 // (env vars like KITTY_WINDOW_ID can be stale in tmux sessions).
                 let protocol_type = capability_proto.unwrap_or(ProtocolType::Halfblocks);
 
+                // Inside tmux this is the terminal underneath, since the query was passed through.
+                let sixel_cursor = caps
+                    .iter()
+                    .find_map(|cap| match cap {
+                        Capability::XtVersion(name) => Some(CursorRestore::from_xtversion(name)),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let kitty_config = KittyConfig {
                     compress: caps.contains(&Capability::KittyCompression),
                     shared_memory: caps.contains(&Capability::KittySharedMemory),
@@ -284,6 +295,7 @@ impl Picker {
                     is_tmux,
                     kitty_config,
                     clear_area: ClearArea::default(),
+                    sixel_cursor,
                 };
                 Ok((picker, caps))
             }
@@ -334,6 +346,7 @@ impl Picker {
             is_tmux: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorRestore::default(),
         }
     }
 
@@ -463,6 +476,7 @@ impl Picker {
                 size,
                 self.is_tmux,
                 self.clear_area,
+                self.sixel_cursor,
             )?)),
             ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new(
                 image,
@@ -514,6 +528,10 @@ impl Picker {
         composite_background(image, self.background_color)
     }
 
+    pub(crate) fn sixel_cursor(&self) -> CursorRestore {
+        self.sixel_cursor
+    }
+
     pub(crate) fn clear_mode(&self) -> ClearArea {
         self.clear_area
     }
@@ -524,6 +542,7 @@ impl Picker {
             ProtocolType::Halfblocks => StatefulProtocolType::Halfblocks(Halfblocks::default()),
             ProtocolType::Sixel => StatefulProtocolType::Sixel(Sixel {
                 is_tmux: self.is_tmux,
+                cursor: self.sixel_cursor,
                 clear_mode: self.clear_area,
                 ..Sixel::default()
             }),
@@ -555,6 +574,7 @@ static DEFAULT_PICKER: Picker = Picker {
         alternate_ids: false,
     },
     clear_area: ClearArea::Alpha,
+    sixel_cursor: CursorRestore::Save,
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -1004,6 +1024,7 @@ mod tests {
     use std::assert_eq;
 
     use crate::protocol::kitty::KittyOptions;
+    use crate::protocol::sixel::CursorRestore;
     #[cfg(not(windows))]
     use std::os::fd::OwnedFd;
 
@@ -1229,6 +1250,7 @@ mod tests {
             is_tmux: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorRestore::default(),
         };
         picker.set_background_color(background);
         picker.set_clear_area(clear_area);
@@ -1395,6 +1417,7 @@ mod tests {
             is_tmux: true,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorRestore::default(),
         };
         picker.set_background_color(Some((1, 2, 3)));
 
@@ -1471,6 +1494,7 @@ mod tests {
             is_tmux: true,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorRestore::default(),
         };
         assert!(picker.tmux_detected());
 

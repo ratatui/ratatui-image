@@ -272,6 +272,7 @@ impl GridProtocol {
                     picker.font_size(),
                     picker.is_tmux,
                     clears_area,
+                    picker.sixel_cursor(),
                 )?;
                 if let Some(sliced) = sliced {
                     grid = grid.with_sliced(sliced);
@@ -552,7 +553,12 @@ mod sixel_grid {
     use image::DynamicImage;
     use ratatui::layout::{Rect, Size};
 
-    use crate::{FontSize, errors::Errors, protocol::sixel, sliced::SlicedProtocol};
+    use crate::{
+        FontSize,
+        errors::Errors,
+        protocol::sixel::{self, CursorRestore},
+        sliced::SlicedProtocol,
+    };
 
     /// How many cells are cut off each side of the image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -570,17 +576,19 @@ mod sixel_grid {
         size: Size,
         is_tmux: bool,
         clears_area: bool,
+        cursor: CursorRestore,
         cache: Mutex<Option<(Crop, String)>>,
         sliced: Option<Box<SlicedProtocol>>,
     }
 
     impl GridSixel {
-        pub fn new(
+        pub(crate) fn new(
             image: &DynamicImage,
             size: Size,
             font_size: FontSize,
             is_tmux: bool,
             clears_area: bool,
+            cursor: CursorRestore,
         ) -> Result<GridSixel, Errors> {
             let rgba = image.to_rgba8();
             let image = IndexedImage::quantize(
@@ -596,6 +604,7 @@ mod sixel_grid {
                 size,
                 is_tmux,
                 clears_area,
+                cursor,
                 cache: Mutex::new(None),
                 sliced: None,
             })
@@ -622,7 +631,16 @@ mod sixel_grid {
                     .map(|data| (crop, data));
             }
             if let Some((_, data)) = cache.as_ref() {
-                sixel::render(data, area, buf);
+                let pixel_height = Self::range(
+                    crop.skip_rows,
+                    crop.drop_rows,
+                    self.size.height,
+                    self.font_size.height,
+                    self.image.height(),
+                )
+                .map_or(0, |(_, height)| height as u32);
+                let restore = self.cursor.restore(pixel_height, self.font_size.height);
+                sixel::render(data, self.is_tmux, restore, area, buf);
             }
         }
 
