@@ -15,9 +15,9 @@ use ratatui::{
 
 use self::{
     halfblocks::Halfblocks,
-    iterm2::Iterm2,
+    iterm2::{Iterm2, StatefulIterm2},
     kitty::{Kitty, StatefulKitty},
-    sixel::Sixel,
+    sixel::{Sixel, StatefulSixel},
 };
 use crate::{FontSize, ResizeEncodeRender, Result};
 
@@ -114,9 +114,9 @@ pub struct StatefulProtocol {
 #[derive(Clone)]
 pub enum StatefulProtocolType {
     Halfblocks(Halfblocks),
-    Sixel(Sixel),
+    Sixel(StatefulSixel),
     Kitty(StatefulKitty),
-    ITerm2(Iterm2),
+    ITerm2(StatefulIterm2),
 }
 
 impl StatefulProtocolType {

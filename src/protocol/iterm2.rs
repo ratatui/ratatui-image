@@ -21,9 +21,6 @@ use crate::picker::ClearArea;
 pub struct Iterm2 {
     pub data: String,
     pub size: Size,
-    pub is_tmux: bool,
-    /// When to erase the cells behind the image.
-    pub(crate) clear_mode: ClearArea,
 }
 
 impl Iterm2 {
@@ -40,12 +37,7 @@ impl Iterm2 {
         clear_mode: ClearArea,
     ) -> Result<Self> {
         let png = encode(&image, size, is_tmux, clear_mode)?;
-        Ok(Self {
-            data: png,
-            size,
-            is_tmux,
-            clear_mode,
-        })
+        Ok(Self { data: png, size })
     }
 }
 
@@ -141,14 +133,47 @@ fn render_area(size: Size, area: Rect, overdraw: bool) -> Option<Rect> {
     Some(Rect::new(area.x, area.y, size.width, size.height))
 }
 
-impl StatefulProtocolTrait for Iterm2 {
+/// How iTerm2 images are encoded, which does not depend on the image. [`StatefulIterm2`]
+/// keeps it to encode every new image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Iterm2Options {
+    /// Wrap the escape sequences for tmux passthrough.
+    pub is_tmux: bool,
+    /// When to erase the cells behind the image.
+    pub clear_area: ClearArea,
+}
+
+/// An [`Iterm2`] that is encoded again for each new image, with the same [`Iterm2Options`].
+#[derive(Clone, Default)]
+pub struct StatefulIterm2 {
+    iterm2: Iterm2,
+    options: Iterm2Options,
+}
+
+impl StatefulIterm2 {
+    pub fn new(options: Iterm2Options) -> Self {
+        Self {
+            iterm2: Iterm2::default(),
+            options,
+        }
+    }
+}
+
+impl ProtocolTrait for StatefulIterm2 {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.iterm2.render(area, buf)
+    }
+
+    fn size(&self) -> Size {
+        self.iterm2.size()
+    }
+}
+
+impl StatefulProtocolTrait for StatefulIterm2 {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        let data = encode(&img, size, self.is_tmux, self.clear_mode)?;
-        *self = Iterm2 {
-            data,
-            size,
-            ..*self
-        };
+        self.iterm2 =
+            Iterm2::with_clear_area(img, size, self.options.is_tmux, self.options.clear_area)?;
         Ok(())
     }
 }

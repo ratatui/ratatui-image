@@ -414,6 +414,8 @@ mod sixel_slice {
                 };
                 debug_assert!(dcs_start.is_some());
                 let dcs_start = dcs_start.unwrap_or(0);
+                // The erase sequences come before the DCS, after the tmux passthrough's start.
+                let clears_area = dcs_start > tmux_start_escape_end(is_tmux).0.len();
 
                 let data = &s.data[dcs_start..];
                 let header_end = find_sixel_header_end(data, dcs_introducer_size);
@@ -425,7 +427,7 @@ mod sixel_slice {
                     size,
                     font_height,
                     is_tmux,
-                    clears_area: s.clears_area,
+                    clears_area,
                     dcs_prefix,
                     decgra_prefix,
                     color_defs,
@@ -542,7 +544,7 @@ mod sixel_slice {
 
         use crate::{
             FontSize, Resize,
-            picker::{ClearArea, Picker, ProtocolType},
+            picker::{Picker, ProtocolType},
             protocol::{Protocol, sixel::Sixel},
             sliced::{SlicedProtocol, sixel_slice::SlicedSixel},
         };
@@ -554,9 +556,6 @@ mod sixel_slice {
             let sixel = Sixel {
                 data,
                 size: Size::default(),
-                is_tmux: false,
-                clears_area: true,
-                clear_mode: ClearArea::default(),
             };
             let sliced = SlicedSixel::from_sixel(sixel, 6, false);
             let sliced = sliced.borrow_dependent();
@@ -678,6 +677,29 @@ mod sixel_slice {
             };
             assert!(sequence(None).starts_with("\x1b[8X"));
             assert!(sequence(Some((1, 2, 3))).starts_with("\x1bP"));
+        }
+
+        #[test]
+        fn test_erase_only_if_transparent_in_tmux() {
+            let transparent = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                160,
+                200,
+                image::Rgba([255, 0, 0, 0]),
+            ));
+            let sequence = |background: Option<(u8, u8, u8)>| {
+                let mut picker = Picker::halfblocks();
+                picker.set_protocol_type(ProtocolType::Sixel);
+                picker.set_background_color(background);
+                picker.is_tmux = true;
+                let SlicedProtocol::Sixel(proto) =
+                    SlicedProtocol::new(&picker, transparent.clone(), None).unwrap()
+                else {
+                    panic!("expected SlicedProtocol::Sixel");
+                };
+                proto.borrow_dependent().to_sequence(0, 0, 8, 10)
+            };
+            assert!(sequence(None).starts_with("\x1bPtmux;\x1b\x1b[8X"));
+            assert!(sequence(Some((1, 2, 3))).starts_with("\x1bPtmux;\x1b\x1bP"));
         }
 
         #[test]

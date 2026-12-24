@@ -13,9 +13,9 @@ use crate::{
     protocol::{
         Protocol, StatefulProtocol, StatefulProtocolType, composite_background,
         halfblocks::Halfblocks,
-        iterm2::Iterm2,
+        iterm2::{Iterm2, Iterm2Options, StatefulIterm2},
         kitty::{Kitty, KittyOptions, StatefulKitty},
-        sixel::Sixel,
+        sixel::{Sixel, SixelOptions, StatefulSixel},
     },
 };
 use cap_parser::{Parser, QueryStdioOptions, Response};
@@ -522,20 +522,20 @@ impl Picker {
     pub fn new_resize_protocol(&self, image: DynamicImage) -> StatefulProtocol {
         let protocol_type = match self.protocol_type {
             ProtocolType::Halfblocks => StatefulProtocolType::Halfblocks(Halfblocks::default()),
-            ProtocolType::Sixel => StatefulProtocolType::Sixel(Sixel {
+            ProtocolType::Sixel => StatefulProtocolType::Sixel(StatefulSixel::new(SixelOptions {
                 is_tmux: self.is_tmux,
-                clear_mode: self.clear_area,
-                ..Sixel::default()
-            }),
+                clear_area: self.clear_area,
+            })),
             ProtocolType::Kitty => StatefulProtocolType::Kitty(StatefulKitty::new(
                 self.kitty_id(),
                 self.kitty_options(),
             )),
-            ProtocolType::Iterm2 => StatefulProtocolType::ITerm2(Iterm2 {
-                is_tmux: self.is_tmux,
-                clear_mode: self.clear_area,
-                ..Iterm2::default()
-            }),
+            ProtocolType::Iterm2 => {
+                StatefulProtocolType::ITerm2(StatefulIterm2::new(Iterm2Options {
+                    is_tmux: self.is_tmux,
+                    clear_area: self.clear_area,
+                }))
+            }
         };
         StatefulProtocol::new(image, self.font_size, self.background_color, protocol_type)
     }
@@ -1013,10 +1013,13 @@ mod tests {
         picker::{
             Capability, ClearArea, KittyConfig, Picker, ProtocolType, cap_parser::QueryStdioOptions,
         },
-        protocol::{Protocol, StatefulProtocolType},
+        protocol::Protocol,
     };
     use image::DynamicImage;
-    use ratatui::layout::Size;
+    use ratatui::{
+        buffer::Buffer,
+        layout::{Rect, Size},
+    };
 
     use super::{cap_parser::Response, interpret_parser_responses};
 
@@ -1357,11 +1360,15 @@ mod tests {
             picker.set_clear_area(mode);
             let mut protocol = picker.new_resize_protocol(transparent.clone());
             protocol.resize_encode(&Resize::Fit(None), Size::new(2, 2));
-            let StatefulProtocolType::Sixel(sixel) = protocol.protocol_type_owned() else {
-                unreachable!()
-            };
-            assert_eq!(sixel.clears_area, clears, "{mode:?}");
-            assert_eq!(sixel.data.contains("\x1b["), clears, "{mode:?}");
+            // What is written into the first cell begins with the erase sequences, or else with
+            // the sixel itself.
+            let mut buf = Buffer::empty(Rect::new(0, 0, 2, 2));
+            protocol.render(Rect::new(0, 0, 2, 2), &mut buf);
+            assert_eq!(
+                buf[(0u16, 0u16)].symbol().starts_with("\x1b["),
+                clears,
+                "{mode:?}"
+            );
         }
     }
 

@@ -29,13 +29,6 @@ use crate::{
 pub struct Sixel {
     pub data: String,
     pub size: Size,
-    pub is_tmux: bool,
-    /// When to erase the cells behind the image.
-    pub(crate) clear_mode: ClearArea,
-    /// Whether the data begins with the sequences that erase the cells behind the image, which is
-    /// `clear_mode` resolved for the encoded image.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) clears_area: bool,
 }
 
 impl Sixel {
@@ -49,17 +42,11 @@ impl Sixel {
         image: DynamicImage,
         size: Size,
         is_tmux: bool,
-        clear_mode: ClearArea,
+        clear_area: ClearArea,
     ) -> Result<Self> {
-        let clears_area = clear_mode.needed(&image);
+        let clears_area = clear_area.needed(&image);
         let data = encode(&image, size, is_tmux, clears_area)?;
-        Ok(Self {
-            data,
-            size,
-            is_tmux,
-            clear_mode,
-            clears_area,
-        })
+        Ok(Self { data, size })
     }
 }
 
@@ -152,16 +139,47 @@ pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
     }
 }
 
-impl StatefulProtocolTrait for Sixel {
+/// How sixel images are encoded, which does not depend on the image. [`StatefulSixel`]
+/// keeps it to encode every new image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SixelOptions {
+    /// Wrap the escape sequences for tmux passthrough.
+    pub is_tmux: bool,
+    /// When to erase the cells behind the image.
+    pub clear_area: ClearArea,
+}
+
+/// A [`Sixel`] that is encoded again for each new image, with the same [`SixelOptions`].
+#[derive(Clone, Default)]
+pub struct StatefulSixel {
+    sixel: Sixel,
+    options: SixelOptions,
+}
+
+impl StatefulSixel {
+    pub fn new(options: SixelOptions) -> Self {
+        Self {
+            sixel: Sixel::default(),
+            options,
+        }
+    }
+}
+
+impl ProtocolTrait for StatefulSixel {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        self.sixel.render(area, buf)
+    }
+
+    fn size(&self) -> Size {
+        self.sixel.size()
+    }
+}
+
+impl StatefulProtocolTrait for StatefulSixel {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        let clears_area = self.clear_mode.needed(&img);
-        let data = encode(&img, size, self.is_tmux, clears_area)?;
-        *self = Sixel {
-            data,
-            size,
-            clears_area,
-            ..*self
-        };
+        self.sixel =
+            Sixel::with_clear_area(img, size, self.options.is_tmux, self.options.clear_area)?;
         Ok(())
     }
 }
