@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.4](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.3...v13.0.0-rc.4) - 2026-12-24
+
+### Fixed
+
+- *(sixel)* put the cursor back after one-column images in any buffer
+
+### Other
+
+- *(screenshots)* show where the cursor ends up after sixels
+- *(protocol)* [**breaking**] split StatefulSixel and StatefulIterm2 from the fixed images
+
 ## [13.0.0-rc.3](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.2...v13.0.0-rc.3) - 2026-12-19
 
 ### Added
