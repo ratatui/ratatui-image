@@ -174,8 +174,11 @@ impl SlicedProtocol {
                     unreachable!("ProtocolType::Sixel must produce Protocol::Sixel");
                 };
 
-                let sliced =
-                    SlicedSixel::from_sixel(sixel, picker.font_size().height, picker.is_tmux);
+                let sliced = SlicedSixel::from_sixel(
+                    sixel,
+                    picker.font_size().height,
+                    picker.sixel_options(),
+                );
 
                 Ok(SlicedProtocol::Sixel(sliced))
             }
@@ -301,7 +304,7 @@ mod sixel_slice {
         picker::cap_parser::tmux_start_escape_end,
         protocol::{
             clear_area,
-            sixel::{self, Sixel},
+            sixel::{self, Sixel, SixelOptions},
         },
     };
 
@@ -316,7 +319,7 @@ mod sixel_slice {
     pub struct SlicedSixelData<'a> {
         size: Size,
         font_height: u16,
-        is_tmux: bool,
+        options: SixelOptions,
         clears_area: bool,
         dcs_prefix: &'a str,
         decgra_prefix: Option<&'a str>,
@@ -336,7 +339,21 @@ mod sixel_slice {
             }
 
             let data = self.to_sequence(skip_line_count, drop_line_count, area.width, area.height);
-            sixel::render(&data, area, buf);
+            if area.width == 1 {
+                let height = self.sliced_height(skip_line_count, drop_line_count);
+                let symbol = self.options.restore_cursor(&data, height, self.font_height);
+                sixel::render(&symbol, area, buf);
+            } else {
+                sixel::render(&data, area, buf);
+            }
+        }
+
+        /// The height in pixels that is drawn after slicing, which is the one that is declared:
+        /// whole bands of 6 pixels.
+        fn sliced_height(&self, skip_line_count: usize, drop_line_count: usize) -> u32 {
+            u32::try_from(self.bands(skip_line_count, drop_line_count).len())
+                .unwrap_or(u32::MAX / 6)
+                * 6
         }
 
         fn bands(&self, skip_line_count: usize, drop_line_count: usize) -> Vec<&str> {
@@ -371,7 +388,7 @@ mod sixel_slice {
             width: u16,
             height: u16,
         ) -> String {
-            let (start, escape, end) = tmux_start_escape_end(self.is_tmux);
+            let (start, escape, end) = tmux_start_escape_end(self.options.is_tmux);
 
             let mut data = String::from(start);
             if self.clears_area {
@@ -402,20 +419,21 @@ mod sixel_slice {
     }
 
     impl SlicedSixel {
-        pub fn from_sixel(sixel: Sixel, font_height: u16, is_tmux: bool) -> SlicedSixel {
+        /// `options` are the ones that `sixel` was made with, except that `clear_area` is not used,
+        /// since the data tells whether it erases.
+        pub fn from_sixel(sixel: Sixel, font_height: u16, options: SixelOptions) -> SlicedSixel {
             // TODO: return a Result, and revisit visibility.
             SlicedSixel::new(sixel, |s| {
                 let size = s.size;
                 // Under tmux the sixel DCS follows the `Ptmux;` wrapper and has a doubled ESC.
-                let (dcs_start, dcs_introducer_size) = if is_tmux {
+                let (dcs_start, dcs_introducer_size) = if options.is_tmux {
                     (s.data.find("\u{1b}\u{1b}P"), 3)
                 } else {
                     (s.data.find("\u{1b}P"), 2)
                 };
                 debug_assert!(dcs_start.is_some());
                 let dcs_start = dcs_start.unwrap_or(0);
-                // The erase sequences come before the DCS, after the tmux passthrough's start.
-                let clears_area = dcs_start > tmux_start_escape_end(is_tmux).0.len();
+                let clears_area = sixel::erases_area(&s.data[..dcs_start]);
 
                 let data = &s.data[dcs_start..];
                 let header_end = find_sixel_header_end(data, dcs_introducer_size);
@@ -426,7 +444,7 @@ mod sixel_slice {
                 SlicedSixelData {
                     size,
                     font_height,
-                    is_tmux,
+                    options,
                     clears_area,
                     dcs_prefix,
                     decgra_prefix,
@@ -545,7 +563,10 @@ mod sixel_slice {
         use crate::{
             FontSize, Resize,
             picker::{Picker, ProtocolType},
-            protocol::{Protocol, sixel::Sixel},
+            protocol::{
+                Protocol,
+                sixel::{Sixel, SixelOptions},
+            },
             sliced::{SlicedProtocol, sixel_slice::SlicedSixel},
         };
 
@@ -557,7 +578,7 @@ mod sixel_slice {
                 data,
                 size: Size::default(),
             };
-            let sliced = SlicedSixel::from_sixel(sixel, 6, false);
+            let sliced = SlicedSixel::from_sixel(sixel, 6, SixelOptions::default());
             let sliced = sliced.borrow_dependent();
             // band1 should be skipped, band2 should be present
             assert_eq!(sliced.bands, vec!["#0band1", "band2", "band3"]);
@@ -576,7 +597,10 @@ mod sixel_slice {
                 let dyn_img = image::ImageReader::open(p).unwrap().decode().unwrap();
                 let dyn_img = Resize::Fit(None).resize(&dyn_img, font_size, size, None);
                 let sixel = Sixel::new(dyn_img, size, false).unwrap();
-                (p, SlicedSixel::from_sixel(sixel, font_size.height, false))
+                (
+                    p,
+                    SlicedSixel::from_sixel(sixel, font_size.height, SixelOptions::default()),
+                )
             });
             for (path, sliced_sixel) in sliced_sixels {
                 let mut source = sliced_sixel.borrow_owner().data.as_str();
@@ -642,7 +666,14 @@ mod sixel_slice {
             let font_size = FontSize::new(8, 16);
             let image = Resize::Fit(None).resize(&image, font_size, size, None);
             let sixel = Sixel::new(image, size, true).unwrap();
-            let sliced = SlicedSixel::from_sixel(sixel, font_size.height, true);
+            let sliced = SlicedSixel::from_sixel(
+                sixel,
+                font_size.height,
+                SixelOptions {
+                    is_tmux: true,
+                    ..SixelOptions::default()
+                },
+            );
             let seq = sliced
                 .borrow_dependent()
                 .to_sequence(0, 0, size.width, size.height);
@@ -677,6 +708,40 @@ mod sixel_slice {
             };
             assert!(sequence(None).starts_with("\x1b[8X"));
             assert!(sequence(Some((1, 2, 3))).starts_with("\x1bP"));
+        }
+
+        /// A sixel that is one column wide has the cursor sequences in its data, which the sliced
+        /// sixel leaves out, and puts around its own sequence when it is rendered.
+        #[test]
+        fn test_one_column_sixel_is_sliced_without_its_cursor_sequences() {
+            // Whether the erase sequences are there depends on the image having an alpha channel.
+            let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                8,
+                32,
+                image::Rgba([255, 0, 0, 0]),
+            ));
+            let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                8,
+                32,
+                image::Rgb([255, 0, 0]),
+            ));
+            for is_tmux in [false, true] {
+                for (image, erases) in [(&rgba, true), (&rgb, false)] {
+                    let mut picker = Picker::halfblocks();
+                    picker.set_protocol_type(ProtocolType::Sixel);
+                    picker.is_tmux = is_tmux;
+                    let SlicedProtocol::Sixel(proto) =
+                        SlicedProtocol::new(&picker, image.clone(), None).unwrap()
+                    else {
+                        panic!("expected SlicedProtocol::Sixel");
+                    };
+                    let seq = proto.borrow_dependent().to_sequence(0, 0, 1, 2);
+                    let case = format!("tmux {is_tmux}, erases {erases}: {seq:?}");
+                    assert_eq!(seq.contains('X'), erases, "{case}");
+                    assert!(!seq.contains("\x1b7") && !seq.contains("\x1b8"), "{case}");
+                    assert!(!seq.contains("\x1b[C"), "{case}");
+                }
+            }
         }
 
         #[test]

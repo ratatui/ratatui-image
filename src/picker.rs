@@ -15,7 +15,7 @@ use crate::{
         halfblocks::Halfblocks,
         iterm2::{Iterm2, Iterm2Options, StatefulIterm2},
         kitty::{Kitty, KittyOptions, StatefulKitty},
-        sixel::{Sixel, SixelOptions, StatefulSixel},
+        sixel::{CursorAfterSixel, Sixel, SixelOptions, StatefulSixel},
     },
 };
 use cap_parser::{Parser, QueryStdioOptions, Response};
@@ -128,6 +128,8 @@ pub struct Picker {
     kitty_config: KittyConfig,
     #[cfg_attr(feature = "serde", serde(default))]
     clear_area: ClearArea,
+    #[cfg_attr(feature = "serde", serde(default))]
+    sixel_cursor: CursorAfterSixel,
 }
 
 /// Whether sixel and iTerm2 images erase the cells behind them first, see
@@ -284,6 +286,7 @@ impl Picker {
                     is_tmux,
                     kitty_config,
                     clear_area: ClearArea::default(),
+                    sixel_cursor: cursor_after_sixel(&caps),
                 };
                 Ok((picker, caps))
             }
@@ -334,6 +337,7 @@ impl Picker {
             is_tmux: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorAfterSixel::default(),
         }
     }
 
@@ -458,11 +462,10 @@ impl Picker {
         let image = composite_background(image, self.background_color);
         match self.protocol_type {
             ProtocolType::Halfblocks => Ok(Protocol::Halfblocks(Halfblocks::new(image, size)?)),
-            ProtocolType::Sixel => Ok(Protocol::Sixel(Sixel::with_clear_area(
+            ProtocolType::Sixel => Ok(Protocol::Sixel(Sixel::with_options(
                 image,
                 size,
-                self.is_tmux,
-                self.clear_area,
+                self.sixel_options(),
             )?)),
             ProtocolType::Kitty => Ok(Protocol::Kitty(Kitty::new(
                 image,
@@ -518,14 +521,21 @@ impl Picker {
         self.clear_area
     }
 
+    pub(crate) fn sixel_options(&self) -> SixelOptions {
+        SixelOptions {
+            is_tmux: self.is_tmux,
+            clear_area: self.clear_area,
+            cursor: self.sixel_cursor,
+        }
+    }
+
     /// Returns a new *stateful* protocol for [`crate::StatefulImage`] widgets.
     pub fn new_resize_protocol(&self, image: DynamicImage) -> StatefulProtocol {
         let protocol_type = match self.protocol_type {
             ProtocolType::Halfblocks => StatefulProtocolType::Halfblocks(Halfblocks::default()),
-            ProtocolType::Sixel => StatefulProtocolType::Sixel(StatefulSixel::new(SixelOptions {
-                is_tmux: self.is_tmux,
-                clear_area: self.clear_area,
-            })),
+            ProtocolType::Sixel => {
+                StatefulProtocolType::Sixel(StatefulSixel::new(self.sixel_options()))
+            }
             ProtocolType::Kitty => StatefulProtocolType::Kitty(StatefulKitty::new(
                 self.kitty_id(),
                 self.kitty_options(),
@@ -555,6 +565,7 @@ static DEFAULT_PICKER: Picker = Picker {
         alternate_ids: false,
     },
     clear_area: ClearArea::Alpha,
+    sixel_cursor: CursorAfterSixel::Unknown,
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -648,6 +659,22 @@ fn font_size_fallback() -> Option<FontSize> {
     }
 
     Some(FontSize::new(x / cols, y / rows))
+}
+
+/// Where the terminal that answered XTVERSION leaves the cursor after a sixel image. Inside tmux
+/// this is the terminal underneath, if the query got through.
+fn cursor_after_sixel(caps: &[Capability]) -> CursorAfterSixel {
+    caps.iter()
+        .find_map(|cap| match cap {
+            Capability::XtVersion(name) if name.starts_with("foot(") => {
+                Some(CursorAfterSixel::LastBandRow)
+            }
+            Capability::XtVersion(name) if name.starts_with("XTerm(") => {
+                Some(CursorAfterSixel::LastRow)
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The blacklist, plus the protocols that are known to be broken in the terminal that answered
@@ -1001,9 +1028,11 @@ fn poll_stdin(timeout_ms: i32, charbuf: &mut [u8; STDIN_READ_SIZE]) -> Result<us
 
 #[cfg(test)]
 mod tests {
+    use crate::picker::cursor_after_sixel;
     use std::assert_eq;
 
     use crate::protocol::kitty::KittyOptions;
+    use crate::protocol::sixel::CursorAfterSixel;
     #[cfg(not(windows))]
     use std::os::fd::OwnedFd;
 
@@ -1232,6 +1261,7 @@ mod tests {
             is_tmux: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorAfterSixel::default(),
         };
         picker.set_background_color(background);
         picker.set_clear_area(clear_area);
@@ -1402,6 +1432,7 @@ mod tests {
             is_tmux: true,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorAfterSixel::default(),
         };
         picker.set_background_color(Some((1, 2, 3)));
 
@@ -1469,6 +1500,42 @@ mod tests {
         assert!(!loaded.kitty_options().alternate_ids);
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_picker_keeps_where_the_cursor_is_left_after_sixel() {
+        let mut picker = Picker::halfblocks();
+        picker.sixel_cursor = CursorAfterSixel::LastBandRow;
+        let json = serde_json::to_value(&picker).unwrap();
+        assert_eq!(json["sixel_cursor"], "lastbandrow");
+        let loaded: Picker = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(loaded.sixel_cursor, CursorAfterSixel::LastBandRow);
+
+        // A picker serialized before the field existed.
+        let mut json = json;
+        json.as_object_mut().unwrap().remove("sixel_cursor");
+        let loaded: Picker = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.sixel_cursor, CursorAfterSixel::Unknown);
+    }
+
+    #[test]
+    fn test_cursor_after_sixel_from_xtversion() {
+        let cursor = |name: &str| cursor_after_sixel(&[Capability::XtVersion(name.into())]);
+        assert_eq!(cursor("foot(1.28.0)"), CursorAfterSixel::LastBandRow);
+        assert_eq!(cursor("XTerm(397)"), CursorAfterSixel::LastRow);
+        for name in [
+            "tmux 3.5a",
+            "Konsole 26.08.3",
+            "mlterm(3.9.4)",
+            "contour 0.8.0",
+        ] {
+            assert_eq!(cursor(name), CursorAfterSixel::Unknown, "{name}");
+        }
+        assert_eq!(
+            cursor_after_sixel(&[Capability::Sixel]),
+            CursorAfterSixel::Unknown
+        );
+    }
+
     #[test]
     fn test_tmux_detected_reflects_is_tmux() {
         let mut picker = Picker {
@@ -1478,6 +1545,7 @@ mod tests {
             is_tmux: true,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
+            sixel_cursor: CursorAfterSixel::default(),
         };
         assert!(picker.tmux_detected());
 

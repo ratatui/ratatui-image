@@ -20,11 +20,14 @@ use crate::picker::ClearArea;
 use crate::{
     Result, errors::Errors, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH,
 };
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
 
 /// The sixel data of an image, to be rendered into a single cell.
 ///
 /// The data begins with sequences that erase the cells behind the image if it has an alpha channel,
-/// see [`crate::picker::ClearArea`].
+/// see [`crate::picker::ClearArea`]. If the image is one column wide, it also puts the cursor back
+/// at the first cell, see [`SixelOptions::cursor`].
 #[derive(Clone, Default)]
 pub struct Sixel {
     pub data: String,
@@ -34,18 +37,46 @@ pub struct Sixel {
 impl Sixel {
     /// Erases the cells behind the image if it has an alpha channel, like
     /// [`ClearArea::Alpha`]. Use [`crate::picker::Picker`] to choose.
+    ///
+    /// If the image is one column wide, the cursor is saved before it and restored after it, like
+    /// [`CursorAfterSixel::Unknown`]. This never moves the cursor relative to where the image ends,
+    /// which the faster [`CursorAfterSixel::LastRow`] and [`CursorAfterSixel::LastBandRow`] do:
+    /// those need the terminal's font size, so use [`crate::picker::Picker::new_protocol`] for them.
+    /// If the image scrolls the screen, the cursor is put back in the wrong row.
     pub fn new(image: DynamicImage, size: Size, is_tmux: bool) -> Result<Self> {
-        Self::with_clear_area(image, size, is_tmux, ClearArea::default())
+        Self::with_options(
+            image,
+            size,
+            SixelOptions {
+                is_tmux,
+                ..SixelOptions::default()
+            },
+        )
     }
 
-    pub(crate) fn with_clear_area(
+    /// The image must be as big as its `size` in cells at the terminal's font size, as
+    /// [`crate::picker::Picker::new_protocol`] makes it. That is how big a cell is, which is
+    /// needed for [`SixelOptions::cursor`].
+    pub(crate) fn with_options(
         image: DynamicImage,
         size: Size,
-        is_tmux: bool,
-        clear_area: ClearArea,
+        options: SixelOptions,
     ) -> Result<Self> {
-        let clears_area = clear_area.needed(&image);
-        let data = encode(&image, size, is_tmux, clears_area)?;
+        let clears_area = options.clear_area.needed(&image);
+        let mut data = encode(&image, size, options.is_tmux, clears_area)?;
+        if size.width == 1 {
+            let rows = u32::from(size.height.max(1));
+            debug_assert!(
+                options.cursor == CursorAfterSixel::Unknown || image.height() % rows == 0,
+                "the image is not as high as its cells"
+            );
+            let font_height = image.height() / rows;
+            data = options.restore_cursor(
+                &data,
+                image.height(),
+                u16::try_from(font_height).unwrap_or(u16::MAX),
+            );
+        }
         Ok(Self { data, size })
     }
 }
@@ -111,18 +142,10 @@ impl ProtocolTrait for Sixel {
     }
 }
 
+/// Render the sixel `data` into the first cell of `area`, and skip the others.
 pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
-    // ratatui's backends skip moving the cursor to a cell that directly follows the previously
-    // written one, assuming the cursor already is there. But a terminal leaves the cursor
-    // somewhere else after a sixel, and the cell to the right of the first cell is not skipped
-    // when the image is only one column wide (or cropped to be), so that cell would be written at
-    // the wrong position and its old content would not be replaced. Therefore, put the cursor
-    // where ratatui expects it to be after the first cell.
-    let mut symbol = String::with_capacity(data.len() + 16);
-    symbol.push_str(data);
-    let _ = write!(symbol, "\x1b[{};{}H", area.y + 1, area.x + 2);
     buf.cell_mut(Into::<Position>::into(area))
-        .map(|cell| cell.set_symbol(&symbol).set_diff_option(UNIT_WIDTH));
+        .map(|cell| cell.set_symbol(data).set_diff_option(UNIT_WIDTH));
 
     let mut skip_first = false;
 
@@ -139,8 +162,41 @@ pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
     }
 }
 
-/// How sixel images are encoded, which does not depend on the image. [`StatefulSixel`]
-/// keeps it to encode every new image.
+/// Where a terminal leaves the cursor after drawing a sixel image.
+///
+/// This is only needed for images that are one column wide: ratatui's backends skip moving the
+/// cursor to a cell that directly follows the previous one, assuming that the cursor already is
+/// there. After a sixel the terminal has left it somewhere else, and where is up to the terminal.
+/// For a wider image the next cell is not the one right of the first, so ratatui moves the cursor
+/// itself.
+///
+/// Part of [`SixelOptions`]. The [`crate::picker::Picker`] knows from the terminal's XTVERSION.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(Deserialize, Serialize),
+    serde(rename_all = "lowercase")
+)]
+#[non_exhaustive]
+pub enum CursorAfterSixel {
+    /// Not known, or it varies: save the cursor before the image, and restore it after.
+    ///
+    /// This works in every terminal and in buffers that are not where the cursor is, like the one
+    /// of `Terminal::insert_before`. But if the image scrolls the screen, the saved row is not the
+    /// first row of the image any more.
+    #[default]
+    Unknown,
+    /// In the last row of the image, which ends where the image does, in the column where it
+    /// started: move up from there, relative to the cursor. This is also right if the image
+    /// scrolled the screen. Observed in xterm.
+    LastRow,
+    /// Like [`CursorAfterSixel::LastRow`], but the image ends at the last pixel of its last band
+    /// of 6 pixels. Observed in foot.
+    LastBandRow,
+}
+
+/// How sixel images are encoded and rendered, which does not depend on the image.
+/// [`StatefulSixel`] keeps it to encode every new image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SixelOptions {
@@ -148,6 +204,61 @@ pub struct SixelOptions {
     pub is_tmux: bool,
     /// When to erase the cells behind the image.
     pub clear_area: ClearArea,
+    /// Where the terminal leaves the cursor after an image, to put it back for images that are
+    /// one column wide.
+    ///
+    /// Anything but [`CursorAfterSixel::Unknown`] needs an image to be as big as its cells at the
+    /// terminal's font size, to know how many rows the image covers.
+    pub cursor: CursorAfterSixel,
+}
+
+impl SixelOptions {
+    /// The `data` of a sixel image with what puts the cursor back at the first cell. The image is
+    /// `pixel_height` pixels high, in cells of `font_height` pixels.
+    ///
+    /// Only for an image that is one column wide, see [`CursorAfterSixel`]: for a wider one the
+    /// data is left alone.
+    ///
+    /// Under tmux, the sequences that the terminal must see are passed through, since only the
+    /// terminal moved the cursor. The move to the right is for tmux itself, which then moves the
+    /// terminal's cursor too.
+    pub(crate) fn restore_cursor(&self, data: &str, pixel_height: u32, font_height: u16) -> String {
+        let rows_of = |height: u32| {
+            let rows = height.div_ceil(u32::from(font_height.max(1)));
+            u16::try_from(rows).unwrap_or(u16::MAX)
+        };
+        let rows_up = match self.cursor {
+            CursorAfterSixel::Unknown => None,
+            CursorAfterSixel::LastRow => Some(rows_of(pixel_height).saturating_sub(1)),
+            CursorAfterSixel::LastBandRow => {
+                Some(rows_of(pixel_height.div_ceil(6) * 6).saturating_sub(1))
+            }
+        };
+
+        let (start, escape, end) = tmux_start_escape_end(self.is_tmux);
+        let mut symbol = String::with_capacity(data.len() + 32);
+        match rows_up {
+            None => {
+                let _ = write!(symbol, "{start}{escape}7{end}");
+                symbol.push_str(data);
+                let _ = write!(symbol, "{start}{escape}8{end}");
+            }
+            Some(rows) => {
+                symbol.push_str(data);
+                if rows > 0 {
+                    let _ = write!(symbol, "{start}{escape}[{rows}A{end}");
+                }
+            }
+        }
+        symbol.push_str("\x1b[C");
+        symbol
+    }
+}
+
+/// Whether `prefix`, what is in the data of a [`Sixel`] before its DCS, erases the area behind
+/// the image, see [`clear_area`]: it is the only thing in there that has an ECH, `X`.
+pub(crate) fn erases_area(prefix: &str) -> bool {
+    prefix.contains('X')
 }
 
 /// A [`Sixel`] that is encoded again for each new image, with the same [`SixelOptions`].
@@ -178,8 +289,121 @@ impl ProtocolTrait for StatefulSixel {
 
 impl StatefulProtocolTrait for StatefulSixel {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        self.sixel =
-            Sixel::with_clear_area(img, size, self.options.is_tmux, self.options.clear_area)?;
+        self.sixel = Sixel::with_options(img, size, self.options)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::Size;
+
+    use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, wrap};
+
+    fn restored(cursor: CursorAfterSixel, is_tmux: bool, height: u32, ch: u16) -> String {
+        SixelOptions {
+            is_tmux,
+            cursor,
+            ..SixelOptions::default()
+        }
+        .restore_cursor("DATA", height, ch)
+    }
+
+    #[test]
+    fn test_unknown_saves_and_restores_cursor() {
+        let restored = |is_tmux| restored(CursorAfterSixel::Unknown, is_tmux, 48, 24);
+        assert_eq!(restored(false), "\x1b7DATA\x1b8\x1b[C");
+        // Only the terminal must see the save and restore, but tmux moves with the right.
+        assert_eq!(
+            restored(true),
+            "\x1bPtmux;\x1b\x1b7\x1b\\DATA\x1bPtmux;\x1b\x1b8\x1b\\\x1b[C"
+        );
+    }
+
+    /// Measured in foot (cells of 12x24 and 6x13 pixels) and xterm (10x19 and 6x13): the cursor
+    /// ends in the last row of the image. xterm goes by the height of the image, and foot by the
+    /// height rounded up to the 6 pixels of a band, which is only different if the cells are not
+    /// a multiple of 6 pixels high. `(font_height, image_height, xterm, foot)` are the rows that
+    /// the cursor moved down.
+    #[test]
+    fn test_last_row_moves_up_to_the_first_row() {
+        let up = |rows: u16| match rows {
+            0 => "DATA\x1b[C".to_string(),
+            rows => format!("DATA\x1b[{rows}A\x1b[C"),
+        };
+        for (font_height, pixel_height, xterm, foot) in [
+            (24, 24, 0, 0),
+            (24, 48, 1, 1),
+            (24, 72, 2, 2),
+            (19, 19, 0, 1),
+            (19, 38, 1, 2),
+            (19, 57, 2, 3),
+            (13, 13, 0, 1),
+            (13, 26, 1, 2),
+            (13, 39, 2, 3),
+            (13, 52, 3, 4),
+        ] {
+            assert_eq!(
+                restored(CursorAfterSixel::LastRow, false, pixel_height, font_height),
+                up(xterm),
+                "xterm, font {font_height}, image {pixel_height}"
+            );
+            assert_eq!(
+                restored(
+                    CursorAfterSixel::LastBandRow,
+                    false,
+                    pixel_height,
+                    font_height
+                ),
+                up(foot),
+                "foot, font {font_height}, image {pixel_height}"
+            );
+        }
+        assert_eq!(
+            restored(CursorAfterSixel::LastRow, true, 48, 24),
+            "DATA\x1bPtmux;\x1b\x1b[1A\x1b\\\x1b[C"
+        );
+    }
+
+    /// ratatui moves the cursor itself after a wider image, so it is left alone.
+    #[test]
+    fn test_sixel_of_one_column_has_the_cursor_sequences_and_a_wider_one_does_not() {
+        let image = |width| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                width * 8,
+                32,
+                image::Rgb([255, 0, 0]),
+            ))
+        };
+        let sixel = |width| {
+            Sixel::with_options(
+                image(u32::from(width)),
+                Size::new(width, 2),
+                SixelOptions::default(),
+            )
+            .unwrap()
+            .data
+        };
+        let narrow = sixel(1);
+        assert!(narrow.starts_with("\x1b7\x1bP"), "{narrow:?}");
+        assert!(narrow.ends_with("\x1b\\\x1b8\x1b[C"), "{narrow:?}");
+        let wide = sixel(2);
+        assert!(wide.starts_with("\x1bP"), "{wide:?}");
+        assert!(wide.ends_with("\x1b\\"), "{wide:?}");
+    }
+
+    /// `erases_area` tells what `wrap` did, with and without tmux.
+    #[test]
+    fn test_erases_area_is_what_wrap_does() {
+        let sixel = "\x1bPq#0;2;100;0;0#0!8~-\x1b\\";
+        for is_tmux in [false, true] {
+            for clear in [false, true] {
+                let data = wrap(sixel, Size::new(2, 2), is_tmux, clear);
+                let dcs = data
+                    .find(if is_tmux { "\x1b\x1bP" } else { "\x1bP" })
+                    .unwrap();
+                assert_eq!(erases_area(&data[..dcs]), clear, "tmux {is_tmux}: {data:?}");
+            }
+        }
     }
 }

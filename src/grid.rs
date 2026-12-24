@@ -265,14 +265,8 @@ impl GridProtocol {
             ProtocolType::Sixel => {
                 let (image, area) = picker.resize_to_area(dyn_img, size, resize);
                 let image = picker.composite(image);
-                let clears_area = picker.clear_mode().needed(&image);
-                let mut grid = GridSixel::new(
-                    &image,
-                    area,
-                    picker.font_size(),
-                    picker.is_tmux,
-                    clears_area,
-                )?;
+                let mut grid =
+                    GridSixel::new(&image, area, picker.font_size(), picker.sixel_options())?;
                 if let Some(sliced) = sliced {
                     grid = grid.with_sliced(sliced);
                 }
@@ -552,7 +546,12 @@ mod sixel_grid {
     use image::DynamicImage;
     use ratatui::layout::{Rect, Size};
 
-    use crate::{FontSize, errors::Errors, protocol::sixel, sliced::SlicedProtocol};
+    use crate::{
+        FontSize,
+        errors::Errors,
+        protocol::sixel::{self, SixelOptions},
+        sliced::SlicedProtocol,
+    };
 
     /// How many cells are cut off each side of the image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,7 +567,7 @@ mod sixel_grid {
         font_size: FontSize,
         /// Size of the whole image, in cells.
         size: Size,
-        is_tmux: bool,
+        options: SixelOptions,
         clears_area: bool,
         cache: Mutex<Option<(Crop, String)>>,
         sliced: Option<Box<SlicedProtocol>>,
@@ -579,9 +578,9 @@ mod sixel_grid {
             image: &DynamicImage,
             size: Size,
             font_size: FontSize,
-            is_tmux: bool,
-            clears_area: bool,
+            options: SixelOptions,
         ) -> Result<GridSixel, Errors> {
+            let clears_area = options.clear_area.needed(image);
             let rgba = image.to_rgba8();
             let image = IndexedImage::quantize(
                 rgba.as_raw(),
@@ -594,7 +593,7 @@ mod sixel_grid {
                 image,
                 font_size,
                 size,
-                is_tmux,
+                options,
                 clears_area,
                 cache: Mutex::new(None),
                 sliced: None,
@@ -622,7 +621,24 @@ mod sixel_grid {
                     .map(|data| (crop, data));
             }
             if let Some((_, data)) = cache.as_ref() {
-                sixel::render(data, area, buf);
+                if area.width == 1 {
+                    // What was cut off is a whole number of cells, so the height that is drawn is
+                    // the one of the rows that are left.
+                    let pixel_height = Self::range(
+                        crop.skip_rows,
+                        crop.drop_rows,
+                        self.size.height,
+                        self.font_size.height,
+                        self.image.height(),
+                    )
+                    .map_or(0, |(_, height)| height as u32);
+                    let symbol =
+                        self.options
+                            .restore_cursor(data, pixel_height, self.font_size.height);
+                    sixel::render(&symbol, area, buf);
+                } else {
+                    sixel::render(data, area, buf);
+                }
             }
         }
 
@@ -654,7 +670,12 @@ mod sixel_grid {
                     BackgroundMode::default(),
                 )
                 .ok()?;
-            Some(sixel::wrap(&sixel, area, self.is_tmux, self.clears_area))
+            Some(sixel::wrap(
+                &sixel,
+                area,
+                self.options.is_tmux,
+                self.clears_area,
+            ))
         }
 
         /// Pixel start and length of the part of one axis that is left, which can be shorter than

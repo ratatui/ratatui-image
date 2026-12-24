@@ -1,6 +1,10 @@
 { pkgs, src, self, system }:
 
 let
+  # The sixel cursor probe, as a command to run in a terminal. It writes its report to a file,
+  # since the terminal closes when it exits.
+  probe = "${self.packages.${system}.sixel-cursor-probe}/bin/sixel_cursor_probe --out /tmp/sixel-probe";
+
   # `runIn` makes the command that starts the terminal and runs a program in it.
   #
   # `terminalProcess` is a pattern for `pkill -f` that matches the terminal, with a bracket in it
@@ -8,7 +12,11 @@ let
   # started again for a screenshot of the `sixel_cursor` example, which shows where the cursor ends
   # up after sixels, as `cursor-<terminal>.png`. Wrapped programs have another name than the one that
   # was started, so the name of the process would not work.
-  makeScreenshotTest = { terminal, runIn, terminalPackages, setup ? null, xwayland ? false, terminalProcess ? null }: pkgs.testers.nixosTest {
+  #
+  # `expectSixel` is for terminals that are known to be used with sixel by the Picker. The sixel
+  # cursor probe skips terminals that use another protocol, so for these a skip is also a failure,
+  # which finds that sixel is no longer detected.
+  makeScreenshotTest = { terminal, runIn, terminalPackages, setup ? null, xwayland ? false, terminalProcess ? null, expectSixel ? false }: pkgs.testers.nixosTest {
     name = "ratatui-test-wayland-${terminal}";
 
     nodes.machine = { pkgs, ... }: {
@@ -122,6 +130,26 @@ let
           machine.screenshot("cursor-${terminal}")
           print("Screenshot saved to test output directory as cursor-${terminal}.png")
       '' else ""}
+
+      # Where this terminal leaves the cursor after a sixel. This is the same terminal, started
+      # again, since the probe needs its own stdin and stdout.
+      with subtest("sixel cursor probe"):
+        machine.succeed("pkill -x demo || true")
+        machine.succeed("rm -f /tmp/sixel-probe")
+        machine.succeed("""
+          systemd-run --uid=test --setenv=XDG_RUNTIME_DIR=/run/user/1000 \
+            --setenv=WAYLAND_DISPLAY=wayland-1 \
+            --setenv=LIBGL_ALWAYS_SOFTWARE=1 \
+            --setenv=QT_QPA_PLATFORM="wayland" \
+            ${if xwayland then "--setenv=DISPLAY=:0" else ""} \
+            --working-directory=/tmp/test-assets \
+            -- ${runIn probe}
+        """)
+        machine.wait_until_succeeds("test -s /tmp/sixel-probe", timeout=60)
+        report = machine.succeed("cat /tmp/sixel-probe")
+        print("SIXEL-PROBE-BEGIN " + "${terminal}" + "\n" + report + "SIXEL-PROBE-END")
+        assert "FAIL" not in report and "ERROR" not in report, "sixel cursor probe failed:\n" + report
+        ${if expectSixel then ''assert "CHECK PASS" in report, "expected sixel to be used:\n" + report'' else ""}
     '';
   };
 
@@ -131,6 +159,7 @@ let
       terminalProcess = "[f]oot";
       runIn = program: "foot ${program}";
       terminalPackages = [ pkgs.foot ];
+      expectSixel = true;
     };
 
     screenshot-test-kitty = makeScreenshotTest {
@@ -170,6 +199,7 @@ let
       terminalProcess = "[x]term";
       runIn = program: "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
       terminalPackages = [ pkgs.xterm ];
+      expectSixel = true;
       xwayland = true;
     };
 
