@@ -146,3 +146,11 @@ jobs:
         with:
           name: screenshot-${{ matrix.terminal }}
           path: result/screenshot-${{ matrix.terminal }}.png
+
+      # Only some terminals have this one: where the cursor ends up after sixel images.
+      - name: Upload sixel cursor screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cursor-${{ matrix.terminal }}
+          path: result/cursor-${{ matrix.terminal }}.png
+          if-no-files-found: ignore

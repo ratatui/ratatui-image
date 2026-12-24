@@ -121,6 +121,18 @@
           '';
         });
 
+      ratatui-sixel-cursor = craneLib.buildPackage (commonArgs
+        // chafaBuildArgs
+        // {
+          inherit cargoArtifacts;
+          pname = "sixel-cursor";
+          cargoExtraArgs = "--example sixel_cursor --no-default-features --features chafa-static,image-defaults,crossterm";
+          installPhaseCommand = ''
+            mkdir -p $out/bin
+            cp target/release/examples/sixel_cursor $out/bin/
+          '';
+        });
+
       screenshotTests = import ./screenshot-tests.nix { inherit pkgs src self system; };
 
       # Feature matrix for checks
@@ -189,6 +201,7 @@
         {
           default = ratatui-image;
           demo = ratatui-demo;
+          sixel-cursor = ratatui-sixel-cursor;
         }
         # The windows cross build needs wine, which nixpkgs only provides on linux.
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

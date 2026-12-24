@@ -31,6 +31,22 @@ jobs:
           terminal_list=$(ls screenshots | sed 's/screenshot-//' | tr '\n' ' ')
           echo "list=$terminal_list" >> $GITHUB_OUTPUT
 
+      # The sixel cursor screenshots, which only some terminals have.
+      - name: Download sixel cursor screenshot artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cursor-*
+          path: cursor-screenshots
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Get terminal list of sixel cursor screenshots
+        id: cursor-terminals
+        run: |
+          mkdir -p cursor-screenshots
+          cursor_list=$(ls cursor-screenshots | sed 's/cursor-//' | tr '\n' ' ')
+          echo "list=$cursor_list" >> $GITHUB_OUTPUT
+
       - name: Check for terminal changes
         id: terminal-changes
         run: |
@@ -76,6 +92,11 @@ jobs:
             curl -f -L "${BASE_URL}/screenshot-${terminal}.png" -o "reference-screenshots/screenshot-${terminal}.png" || echo "No reference screenshot found for ${terminal}"
           done
 
+          for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
+            echo "Downloading reference sixel cursor screenshot for ${terminal}..."
+            curl -f -L "${BASE_URL}/cursor-${terminal}.png" -o "reference-screenshots/cursor-${terminal}.png" || echo "No reference sixel cursor screenshot found for ${terminal}"
+          done
+
       - name: Create image diffs
         run: |
           mkdir -p diffs
@@ -111,6 +132,25 @@ jobs:
             fi
           done
 
+      - name: Create sixel cursor image diffs
+        run: |
+          mkdir -p diffs
+
+          for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
+            if [ -f "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png" ] && [ -f "reference-screenshots/cursor-${terminal}.png" ]; then
+              echo "Creating sixel cursor diff for ${terminal}..."
+              set +e
+              ./dify "reference-screenshots/cursor-${terminal}.png" "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png"
+              echo "Difference amount for ${terminal}: $?"
+              set -e
+              if [ -f "diff.png" ]; then
+                mv diff.png "diffs/cursor-diff-${terminal}.png"
+              fi
+            else
+              echo "Missing sixel cursor screenshot or reference for ${terminal}, skipping diff"
+            fi
+          done
+
       - name: Organize screenshots for deployment
         run: |
           mkdir -p pages
@@ -130,6 +170,14 @@ jobs:
             if [ -f "diffs/diff-${terminal}.png" ]; then
               cp "diffs/diff-${terminal}.png" "pages/diff-${terminal}.png"
               echo "Copied diff for ${terminal}"
+            fi
+          done
+
+          # The sixel cursor screenshots and their diffs
+          for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
+            cp "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png" "pages/cursor-${terminal}.png"
+            if [ -f "diffs/cursor-diff-${terminal}.png" ]; then
+              cp "diffs/cursor-diff-${terminal}.png" "pages/cursor-diff-${terminal}.png"
             fi
           done
 
@@ -209,6 +257,31 @@ jobs:
             fi
           done
 
+          # The sixel cursor tests are at the end, in the same details
+          cursor_list="${{ steps.cursor-terminals.outputs.list }}"
+          if [ -n "$(echo $cursor_list)" ]; then
+            echo "## Sixel cursor movement tests" >> comment_body.txt
+            echo "" >> comment_body.txt
+            echo "Images that are one, two and three columns wide, with a bar right of each, drawn into a buffer that is copied into the terminal at an offset. The bars must be right of the images, in all three sections." >> comment_body.txt
+            echo "" >> comment_body.txt
+
+            for terminal in $cursor_list; do
+              echo "### ${terminal}" >> comment_body.txt
+              echo "![${terminal} sixel cursor screenshot](${BASE_URL}/cursor-${terminal}.png)" >> comment_body.txt
+              echo "" >> comment_body.txt
+
+              diff_url="${BASE_URL}/cursor-diff-${terminal}.png"
+              if curl -f -s -I "$diff_url" > /dev/null 2>&1; then
+                echo "**Image diff vs master:**" >> comment_body.txt
+                echo "![${terminal} sixel cursor diff]($diff_url)" >> comment_body.txt
+                echo "" >> comment_body.txt
+              else
+                echo "**No diff available** (no changes detected)" >> comment_body.txt
+                echo "" >> comment_body.txt
+              fi
+            done
+          fi
+
           echo "</details>" >> comment_body.txt
 
       - name: Comment on PR with all screenshots
@@ -241,6 +314,22 @@ jobs:
           terminal_list=$(ls screenshots | sed 's/screenshot-//' | tr '\n' ' ')
           echo "list=$terminal_list" >> $GITHUB_OUTPUT
 
+      - name: Download sixel cursor screenshot artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cursor-*
+          path: cursor-screenshots
+          merge-multiple: false
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Get terminal list of sixel cursor screenshots
+        id: cursor-terminals
+        run: |
+          mkdir -p cursor-screenshots
+          cursor_list=$(ls cursor-screenshots | sed 's/cursor-//' | tr '\n' ' ')
+          echo "list=$cursor_list" >> $GITHUB_OUTPUT
+
       - name: Organize screenshots for Pages
         run: |
           mkdir -p pages/images
@@ -255,6 +344,12 @@ jobs:
             else
               echo "Warning: Screenshot file not found for ${terminal}"
             fi
+          done
+
+          # The sixel cursor screenshots are the references for the diffs of pull requests
+          for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
+            cp "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png" "pages/images/cursor-${terminal}.png"
+            echo "Copied sixel cursor screenshot for ${terminal}"
           done
 
           # Create an index page with timestamp
@@ -292,6 +387,17 @@ jobs:
             fi
             echo "</div>" >> pages/index.html
           done
+
+          # And the sixel cursor screenshots, at the end
+          if [ -n "$(echo ${{ steps.cursor-terminals.outputs.list }})" ]; then
+            echo "<h1>Sixel cursor movement tests</h1>" >> pages/index.html
+            for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
+              echo "<div class='terminal'>" >> pages/index.html
+              echo "<h2 id=\"cursor-$terminal\">$terminal</h2>" >> pages/index.html
+              echo "<img src='images/cursor-${terminal}.png' alt='$terminal sixel cursor screenshot'>" >> pages/index.html
+              echo "</div>" >> pages/index.html
+            done
+          fi
 
           echo "</div></body></html>" >> pages/index.html
 
