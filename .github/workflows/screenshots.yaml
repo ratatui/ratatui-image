@@ -240,13 +240,14 @@ jobs:
           echo "<details><summary>Screenshots from all terminal emulators:</summary>" >> comment_body.txt
           echo "" >> comment_body.txt
 
-          for terminal in $terminal_list; do
+          add_terminal() {
+            local terminal="$1"
             echo "### ${terminal}" >> comment_body.txt
             echo "![${terminal} screenshot](${BASE_URL}/screenshot-${terminal}.png)" >> comment_body.txt
             echo "" >> comment_body.txt
 
             # Check if diff image exists by trying to fetch it
-            diff_url="${BASE_URL}/diff-${terminal}.png"
+            local diff_url="${BASE_URL}/diff-${terminal}.png"
             if curl -f -s -I "$diff_url" > /dev/null 2>&1; then
               echo "**Image diff vs master:**" >> comment_body.txt
               echo "![${terminal} diff]($diff_url)" >> comment_body.txt
@@ -255,7 +256,21 @@ jobs:
               echo "**No diff available** (no changes detected)" >> comment_body.txt
               echo "" >> comment_body.txt
             fi
+          }
+
+          # The terminals by themselves first, then the same ones running tmux
+          for terminal in $terminal_list; do
+            case "$terminal" in *-tmux) ;; *) add_terminal "$terminal" ;; esac
           done
+
+          tmux_list=$(for terminal in $terminal_list; do case "$terminal" in *-tmux) echo "$terminal" ;; esac; done)
+          if [ -n "$tmux_list" ]; then
+            echo "## Same terminals, with the demo running inside of tmux" >> comment_body.txt
+            echo "" >> comment_body.txt
+            for terminal in $tmux_list; do
+              add_terminal "$terminal"
+            done
+          fi
 
           # The sixel cursor tests are at the end, in the same details
           cursor_list="${{ steps.cursor-terminals.outputs.list }}"
@@ -375,7 +390,8 @@ jobs:
           EOF
 
           # Add screenshots to index using local images
-          for terminal in $terminal_list; do
+          add_terminal() {
+            local terminal="$1"
             echo "<div class='terminal'>" >> pages/index.html
             echo "<h2 id=\"$terminal\">$terminal</h2>" >> pages/index.html
 
@@ -386,7 +402,20 @@ jobs:
               echo "<p>No screenshot available</p>" >> pages/index.html
             fi
             echo "</div>" >> pages/index.html
+          }
+
+          # The terminals by themselves first, then the same ones running tmux
+          for terminal in $terminal_list; do
+            case "$terminal" in *-tmux) ;; *) add_terminal "$terminal" ;; esac
           done
+
+          tmux_list=$(for terminal in $terminal_list; do case "$terminal" in *-tmux) echo "$terminal" ;; esac; done)
+          if [ -n "$tmux_list" ]; then
+            echo "<h1>Same terminals, with the demo running inside of tmux</h1>" >> pages/index.html
+            for terminal in $tmux_list; do
+              add_terminal "$terminal"
+            done
+          fi
 
           # And the sixel cursor screenshots, at the end
           if [ -n "$(echo ${{ steps.cursor-terminals.outputs.list }})" ]; then

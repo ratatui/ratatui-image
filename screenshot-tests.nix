@@ -153,8 +153,24 @@ let
     '';
   };
 
-  screenshotTests = {
-    screenshot-test-foot = makeScreenshotTest {
+  # The same test, but with the program running inside of tmux in the terminal. `allow-passthrough`
+  # is for the protocols that tmux does not know, like kitty graphics.
+  tmuxRun = pkgs.writeShellScript "tmux-run" ''
+    # tmux does not start with a $TERM that has no terminfo, like rio's.
+    ${pkgs.ncurses}/bin/infocmp "$TERM" >/dev/null 2>&1 || export TERM=xterm-256color
+    exec ${pkgs.tmux}/bin/tmux new-session "$@"
+  '';
+
+  withTmux = args: makeScreenshotTest (args // {
+    terminal = "${args.terminal}-tmux";
+    expectSixel = false; # the probe skips tmux, which answers the cursor position itself
+    runIn = program: args.runIn "${tmuxRun} ${program}";
+    terminalPackages = args.terminalPackages ++ [ pkgs.tmux ];
+    setup = "echo 'set -g allow-passthrough on' > /home/test/.tmux.conf" + (if args ? setup then " && ${args.setup}" else "");
+  });
+
+  terminals = {
+    foot = {
       terminal = "foot";
       terminalProcess = "[f]oot";
       runIn = program: "foot ${program}";
@@ -162,39 +178,39 @@ let
       expectSixel = true;
     };
 
-    screenshot-test-kitty = makeScreenshotTest {
+    kitty = {
       terminal = "kitty";
       runIn = program: "kitty ${program}";
       terminalPackages = [ pkgs.kitty ];
     };
 
-    screenshot-test-wezterm = makeScreenshotTest {
+    wezterm = {
       terminal = "wezterm";
       runIn = program: "wezterm start --always-new-process --cwd /tmp/test-assets -- ${program}";
       terminalPackages = [ pkgs.wezterm ];
     };
 
-    screenshot-test-ghostty = makeScreenshotTest {
+    ghostty = {
       terminal = "ghostty";
       runIn = program: "ghostty -e ${program}";
       terminalPackages = [ pkgs.ghostty ];
     };
 
-    screenshot-test-mlterm = makeScreenshotTest {
+    mlterm = {
       terminal = "mlterm";
       terminalProcess = "[m]lterm";
       runIn = program: "mlterm -e ${program}";
       terminalPackages = [ pkgs.mlterm ];
     };
 
-    screenshot-test-rio = makeScreenshotTest {
+    rio = {
       terminal = "rio";
       runIn = program: "rio -w /tmp/test-assets -e ${program}";
       terminalPackages = [ pkgs.rio ];
       setup = "mkdir -p /home/test/.config/rio && touch /home/test/.config/rio/config.toml"; # Skip welcome screen
     };
 
-    screenshot-test-xterm-vt340 = makeScreenshotTest {
+    xterm-vt340 = {
       terminal = "xterm-vt340";
       terminalProcess = "[x]term";
       runIn = program: "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
@@ -203,26 +219,26 @@ let
       xwayland = true;
     };
 
-    screenshot-test-xterm = makeScreenshotTest {
+    xterm = {
       terminal = "xterm";
       runIn = program: "xterm -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
       terminalPackages = [ pkgs.xterm ];
       xwayland = true;
     };
 
-    screenshot-test-blackbox = makeScreenshotTest {
+    blackbox = {
       terminal = "blackbox";
       runIn = program: "blackbox-terminal -c \"${program}\"";
       terminalPackages = [ pkgs.blackbox-terminal ];
     };
 
-    screenshot-test-xfce4-terminal = makeScreenshotTest {
+    xfce4-terminal = {
       terminal = "xfce4-terminal";
       runIn = program: "xfce4-terminal -e \"${program}\"";
       terminalPackages = [ pkgs.xfce.xfce4-terminal ];
     };
 
-    screenshot-test-contour = makeScreenshotTest {
+    contour = {
       terminal = "contour";
       terminalProcess = "[c]ontour";
       # This sleep is different: it's something about stdin not being ready immeadiately.
@@ -230,18 +246,29 @@ let
       terminalPackages = [ pkgs.contour ];
     };
 
-    screenshot-test-alacritty = makeScreenshotTest {
+    alacritty = {
       terminal = "alacritty";
       runIn = program: "alacritty -e ${program}";
       terminalPackages = [ pkgs.alacritty ];
     };
 
-    screenshot-test-konsole = makeScreenshotTest {
+    konsole = {
       terminal = "konsole";
       terminalProcess = "[k]onsole";
       runIn = program: "konsole -e ${program}";
       terminalPackages = [ pkgs.kdePackages.konsole pkgs.kdePackages.qtwayland ];
     };
   };
+
+  # Every terminal is tested by itself, and again with the program running inside of tmux.
+  screenshotTests =
+    pkgs.lib.mapAttrs' (name: args: {
+      name = "screenshot-test-${name}";
+      value = makeScreenshotTest args;
+    }) terminals
+    // pkgs.lib.mapAttrs' (name: args: {
+      name = "screenshot-test-${name}-tmux";
+      value = withTmux args;
+    }) terminals;
 in
 screenshotTests
