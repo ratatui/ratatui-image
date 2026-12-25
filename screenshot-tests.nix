@@ -10,8 +10,8 @@ let
   # `terminalProcess` is a pattern for `pkill -f` that matches the terminal, with a bracket in it
   # like `[k]onsole` so that it does not match itself. If it is set, the terminal is killed and
   # started again for a screenshot of the `sixel_cursor` example, which shows where the cursor ends
-  # up after sixels, as `cursor-<terminal>.png`. Wrapped programs have another name than the one that
-  # was started, so the name of the process would not work.
+  # up after sixels and iTerm2 images, as `cursor-<terminal>.png`. Wrapped programs have another
+  # name than the one that was started, so the name of the process would not work.
   #
   # `expectSixel` is for terminals that are known to be used with sixel by the Picker. The sixel
   # cursor probe skips terminals that use another protocol, so for these a skip is also a failure,
@@ -105,7 +105,7 @@ let
           print("Screenshot saved to test output directory as screenshot-${terminal}.png")
       ${if terminalProcess != null then ''
       # Where the cursor ends up after sixels, with the same terminal started again.
-      with subtest("sixel cursor screenshot"):
+      with subtest("cursor screenshot"):
         machine.succeed("pkill -x demo || true")
         # Some terminals stay open after the program ended, and would be in the screenshot.
         machine.succeed("pkill -f '${terminalProcess}' || true")
@@ -186,6 +186,7 @@ let
 
     wezterm = {
       terminal = "wezterm";
+      terminalProcess = "[w]ezterm"; # uses iTerm2 images, which move the cursor differently
       runIn = program: "wezterm start --always-new-process --cwd /tmp/test-assets -- ${program}";
       terminalPackages = [ pkgs.wezterm ];
     };

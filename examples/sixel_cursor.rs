@@ -1,5 +1,6 @@
 //! Images that are one, two and three columns wide, for looking at where the cursor ends up after
-//! a sixel.
+//! a sixel (or an iTerm2 image, which does not move the cursor at all, and under tmux, which
+//! passes the image through before it draws what came before it).
 //!
 //! Each image has a colored bar right of it. A bar is written after the image, and ratatui's
 //! backends do not move the cursor to it if the image is only one column wide: the cell

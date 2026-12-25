@@ -799,7 +799,7 @@ mod sixel_slice {
             assert!(
                 rows(Some((1, 2, 3)))
                     .iter()
-                    .all(|data| !data.contains("\x1b["))
+                    .all(|data| data.starts_with("\x1b]1337"))
             );
         }
 

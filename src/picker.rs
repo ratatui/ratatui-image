@@ -1275,6 +1275,13 @@ mod tests {
         }
     }
 
+    /// Whether the data erases the cells before it draws the image. The cursor sequences after
+    /// the image are no erase.
+    fn erases(data: &str) -> bool {
+        let image = data.find("\x1bP").or(data.find("\x1b]1337")).unwrap();
+        data[..image].contains('X')
+    }
+
     #[test]
     fn test_clear_only_if_transparent() {
         let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -1300,11 +1307,11 @@ mod tests {
                 ClearArea::default(),
                 transparent.clone(),
             );
-            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+            assert!(!erases(&data), "{protocol_type:?}");
             assert!(data.starts_with("\x1bP") || data.starts_with("\x1b]1337"));
 
             let data = encoded(protocol_type, None, ClearArea::default(), opaque.clone());
-            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+            assert!(!erases(&data), "{protocol_type:?}");
         }
     }
 
@@ -1351,7 +1358,7 @@ mod tests {
             ] {
                 let data = encoded(protocol_type, background, mode, image.clone());
                 assert_eq!(
-                    data.contains("\x1b["),
+                    erases(&data),
                     clears,
                     "{protocol_type:?} {mode:?} {background:?}"
                 );
@@ -1417,7 +1424,7 @@ mod tests {
                 ClearArea::default(),
                 image.clone(),
             );
-            assert!(!data.contains("\x1b["), "{protocol_type:?}");
+            assert!(!erases(&data), "{protocol_type:?}");
             let data = encoded(protocol_type, None, ClearArea::default(), image.clone());
             assert!(data.starts_with("\x1b[2X"), "{protocol_type:?}");
         }

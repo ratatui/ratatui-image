@@ -314,7 +314,7 @@ impl GridProtocol {
 /// with one image per cell. The cells are kept in a flat list indexed by `row * columns + column`,
 /// each encoded when it is first drawn. Moving the image only changes which cells are drawn where.
 mod iterm2_grid {
-    use std::{fmt::Write as _, sync::OnceLock};
+    use std::sync::OnceLock;
 
     use image::DynamicImage;
     use ratatui::{
@@ -416,13 +416,7 @@ mod iterm2_grid {
                     let Some(buffer_cell) = buf.cell_mut((x, y)) else {
                         continue;
                     };
-                    // ratatui's backends skip moving the cursor to a cell that directly follows
-                    // the previously written one, but the cursor does not advance after an image
-                    // (`doNotMoveCursor`), so put it where ratatui expects it.
-                    let mut symbol = String::with_capacity(data.len() + 16);
-                    symbol.push_str(data);
-                    let _ = write!(symbol, "\x1b[{};{}H", y + 1, x + 2);
-                    buffer_cell.set_symbol(&symbol).set_diff_option(UNIT_WIDTH);
+                    buffer_cell.set_symbol(data).set_diff_option(UNIT_WIDTH);
                 }
             }
         }
