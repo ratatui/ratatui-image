@@ -263,9 +263,9 @@ jobs:
             fi
           }
 
-          # The terminals by themselves first, then the same ones running tmux
+          # The terminals by themselves first, then the same ones running tmux and zellij
           for terminal in $terminal_list; do
-            case "$terminal" in *-tmux) ;; *) add_terminal "$terminal" ;; esac
+            case "$terminal" in *-tmux|*-zellij) ;; *) add_terminal "$terminal" ;; esac
           done
 
           tmux_list=$(for terminal in $terminal_list; do case "$terminal" in *-tmux) echo "$terminal" ;; esac; done)
@@ -273,6 +273,15 @@ jobs:
             echo "## Same terminals, with the demo running inside of tmux" >> comment_body.txt
             echo "" >> comment_body.txt
             for terminal in $tmux_list; do
+              add_terminal "$terminal"
+            done
+          fi
+
+          zellij_list=$(for terminal in $terminal_list; do case "$terminal" in *-zellij) echo "$terminal" ;; esac; done)
+          if [ -n "$zellij_list" ]; then
+            echo "## Same terminals, with the demo running inside of zellij" >> comment_body.txt
+            echo "" >> comment_body.txt
+            for terminal in $zellij_list; do
               add_terminal "$terminal"
             done
           fi
@@ -411,15 +420,23 @@ jobs:
             echo "</div>" >> pages/index.html
           }
 
-          # The terminals by themselves first, then the same ones running tmux
+          # The terminals by themselves first, then the same ones running tmux and zellij
           for terminal in $terminal_list; do
-            case "$terminal" in *-tmux) ;; *) add_terminal "$terminal" ;; esac
+            case "$terminal" in *-tmux|*-zellij) ;; *) add_terminal "$terminal" ;; esac
           done
 
           tmux_list=$(for terminal in $terminal_list; do case "$terminal" in *-tmux) echo "$terminal" ;; esac; done)
           if [ -n "$tmux_list" ]; then
             echo "<h1>Same terminals, with the demo running inside of tmux</h1>" >> pages/index.html
             for terminal in $tmux_list; do
+              add_terminal "$terminal"
+            done
+          fi
+
+          zellij_list=$(for terminal in $terminal_list; do case "$terminal" in *-zellij) echo "$terminal" ;; esac; done)
+          if [ -n "$zellij_list" ]; then
+            echo "<h1>Same terminals, with the demo running inside of zellij</h1>" >> pages/index.html
+            for terminal in $zellij_list; do
               add_terminal "$terminal"
             done
           fi

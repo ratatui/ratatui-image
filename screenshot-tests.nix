@@ -13,10 +13,12 @@ let
   # up after sixels and iTerm2 images, as `cursor-<terminal>.png`. Wrapped programs have another
   # name than the one that was started, so the name of the process would not work.
   #
+  # `runProbe` is false for the terminals where the probe does not finish.
+  #
   # `expectSixel` is for terminals that are known to be used with sixel by the Picker. The sixel
   # cursor probe skips terminals that use another protocol, so for these a skip is also a failure,
   # which finds that sixel is no longer detected.
-  makeScreenshotTest = { terminal, runIn, terminalPackages, setup ? null, xwayland ? false, terminalProcess ? null, expectSixel ? false }: pkgs.testers.nixosTest {
+  makeScreenshotTest = { terminal, runIn, terminalPackages, setup ? null, xwayland ? false, terminalProcess ? null, expectSixel ? false, runProbe ? true }: pkgs.testers.nixosTest {
     name = "ratatui-test-wayland-${terminal}";
 
     nodes.machine = { pkgs, ... }: {
@@ -133,6 +135,7 @@ let
 
       # Where this terminal leaves the cursor after a sixel. This is the same terminal, started
       # again, since the probe needs its own stdin and stdout.
+      ${if runProbe then ''
       with subtest("sixel cursor probe"):
         machine.succeed("pkill -x demo || true")
         machine.succeed("rm -f /tmp/sixel-probe")
@@ -150,6 +153,7 @@ let
         print("SIXEL-PROBE-BEGIN " + "${terminal}" + "\n" + report + "SIXEL-PROBE-END")
         assert "FAIL" not in report and "ERROR" not in report, "sixel cursor probe failed:\n" + report
         ${if expectSixel then ''assert "CHECK PASS" in report, "expected sixel to be used:\n" + report'' else ""}
+      '' else ""}
     '';
   };
 
@@ -167,6 +171,39 @@ let
     runIn = program: args.runIn "${tmuxRun} ${program}";
     terminalPackages = args.terminalPackages ++ [ pkgs.tmux ];
     setup = "echo 'set -g allow-passthrough on' > /home/test/.tmux.conf" + (if args ? setup then " && ${args.setup}" else "");
+  });
+
+  # The same, with zellij. The program runs in a borderless command pane of a layout without bars.
+  zellijRun = pkgs.writeShellScript "zellij-run" ''
+    ${pkgs.ncurses}/bin/infocmp "$TERM" >/dev/null 2>&1 || export TERM=xterm-256color
+    layout=$(${pkgs.coreutils}/bin/mktemp --suffix .kdl)
+    ${pkgs.coreutils}/bin/cat > "$layout" <<EOF
+    layout {
+        pane borderless=true command="$1" {
+            args $(for arg in "''${@:2}"; do printf '"%s" ' "$arg"; done)
+        }
+    }
+    EOF
+    exec ${pkgs.zellij}/bin/zellij --layout "$layout"
+  '';
+
+  # Without this, zellij starts with a welcome card for its desktop integration.
+  zellijState = pkgs.writeText "desktop_integration.json" (builtins.toJSON {
+    launcher = null;
+    icons = [ ];
+    binary_copy = null;
+    windows = { start_menu = null; explorer_item = false; jump_list = false; added_to_path = null; };
+    repair = { declined = [ ]; never = false; };
+    flags = [ "WizardDismissed" "SetupNeverShow" ];
+    missing_services = [ ];
+  });
+
+  withZellij = args: makeScreenshotTest (args // {
+    terminal = "${args.terminal}-zellij";
+    runProbe = false; # the probe hangs waiting for the cursor position after a sixel in zellij
+    runIn = program: args.runIn "${zellijRun} ${program}";
+    terminalPackages = args.terminalPackages ++ [ pkgs.zellij ];
+    setup = "mkdir -p /home/test/.config/zellij && (echo 'show_startup_tips false'; echo 'show_release_notes false'; echo 'pane_frames false') > /home/test/.config/zellij/config.kdl && mkdir -p /home/test/.local/share/zellij && cp ${zellijState} /home/test/.local/share/zellij/desktop_integration.json && chown -R test /home/test/.config /home/test/.local" + (if args ? setup then " && ${args.setup}" else "");
   });
 
   terminals = {
@@ -261,7 +298,7 @@ let
     };
   };
 
-  # Every terminal is tested by itself, and again with the program running inside of tmux.
+  # Every terminal is tested by itself, and again with the program running inside of tmux and zellij.
   screenshotTests =
     pkgs.lib.mapAttrs' (name: args: {
       name = "screenshot-test-${name}";
@@ -270,6 +307,10 @@ let
     // pkgs.lib.mapAttrs' (name: args: {
       name = "screenshot-test-${name}-tmux";
       value = withTmux args;
+    }) terminals
+    // pkgs.lib.mapAttrs' (name: args: {
+      name = "screenshot-test-${name}-zellij";
+      value = withZellij args;
     }) terminals;
 in
 screenshotTests
