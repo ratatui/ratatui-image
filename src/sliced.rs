@@ -360,9 +360,14 @@ mod sixel_slice {
             let skip_bands = (skip_line_count * self.font_height as usize).div_ceil(6);
 
             let bands: Vec<&str> = self.bands.to_vec();
-            let end_bands = ((self.size.height.saturating_sub(drop_line_count as u16)) as usize
-                * self.font_height as usize)
-                / 6;
+            let end_bands = if drop_line_count == 0 {
+                // The image's last band may be only partly filled.
+                bands.len()
+            } else {
+                (self.size.height.saturating_sub(drop_line_count as u16)) as usize
+                    * self.font_height as usize
+                    / 6
+            };
             let take_bands = end_bands.saturating_sub(skip_bands);
 
             let sliced_bands: Vec<&str> = bands
@@ -834,6 +839,26 @@ mod sixel_slice {
             assert_eq!(sliced.bands(0, 0)[17..], sliced.bands(5, 0)[..]);
             // Nothing left between skip and drop.
             assert!(sliced.bands(6, 6).is_empty());
+        }
+
+        #[test]
+        fn test_partial_last_band_is_kept() {
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(ProtocolType::Sixel);
+            let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 40));
+
+            let SlicedProtocol::Sixel(proto) = SlicedProtocol::new(&picker, image, None).unwrap()
+            else {
+                panic!("expected SlicedProtocol::Sixel");
+            };
+            let sliced = proto.borrow_dependent();
+
+            // 2 rows of 20px: ceil(40 / 6) = 7 bands.
+            assert_eq!(7, sliced.bands(0, 0).len());
+            // Skipping the first row still ends at the last band.
+            assert_eq!(sliced.bands(0, 0)[4..], sliced.bands(1, 0)[..]);
+            // A dropped row still rounds down to whole bands above it.
+            assert_eq!(3, sliced.bands(0, 1).len());
         }
     }
 }
