@@ -296,7 +296,8 @@ impl Picker {
                     is_tmux,
                     kitty_config,
                     clear_area: ClearArea::default(),
-                    // The cursor is tmux's then, not that of the terminal that answered XTVERSION.
+                    // XTVERSION names the terminal underneath tmux, but with sixels drawn by tmux
+                    // it is tmux that decides where the cursor ends up, so that is unknown.
                     sixel_cursor: if tmux_renders_sixel {
                         CursorAfterSixel::Unknown
                     } else {
