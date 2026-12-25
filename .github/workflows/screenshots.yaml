@@ -221,6 +221,9 @@ jobs:
           # Base URL for raw GitHub content
           BASE_URL="https://raw.githubusercontent.com/benjajaja/ratatui-image-screenshots/pr-${{ steps.pr.outputs.number }}"
 
+          # The page with the screenshots from master, which has an anchor for each terminal
+          MASTER_PAGE="https://benjajaja.github.io/ratatui-image-screenshots/"
+
           # Initialize comment body
           echo "Merge of ${{ github.event.workflow_run.head_sha }} to \`master\`" > comment_body.txt
           echo "" >> comment_body.txt
@@ -251,6 +254,8 @@ jobs:
             if curl -f -s -I "$diff_url" > /dev/null 2>&1; then
               echo "**Image diff vs master:**" >> comment_body.txt
               echo "![${terminal} diff]($diff_url)" >> comment_body.txt
+              echo "" >> comment_body.txt
+              echo "[Open the master screenshot](${MASTER_PAGE}#${terminal})" >> comment_body.txt
               echo "" >> comment_body.txt
             else
               echo "**No diff available** (no changes detected)" >> comment_body.txt
@@ -289,6 +294,8 @@ jobs:
               if curl -f -s -I "$diff_url" > /dev/null 2>&1; then
                 echo "**Image diff vs master:**" >> comment_body.txt
                 echo "![${terminal} cursor diff]($diff_url)" >> comment_body.txt
+                echo "" >> comment_body.txt
+                echo "[Open the master screenshot](${MASTER_PAGE}#cursor-${terminal})" >> comment_body.txt
                 echo "" >> comment_body.txt
               else
                 echo "**No diff available** (no changes detected)" >> comment_body.txt
