@@ -265,17 +265,18 @@ impl Picker {
             && caps.contains(&Capability::Tmux)
         {
             is_tmux = true;
+            let tmux_has_sixel = caps.contains(&Capability::Sixel);
             enable_tmux_passthrough();
             result = query_with_timeout(true, &options).map(|(proto, font_size, mut caps)| {
                 caps.push(Capability::Tmux);
                 (proto, font_size, caps)
             });
-            // tmux answers DA1 itself with sixel support when it was built with it, but only
-            // draws sixels if the terminal underneath supports them too, which it knows from
-            // the (wrapped) DA1 reply that it got. If so, plain sixels are better than wrapped
-            // ones: tmux then clips, scrolls and redraws them with the pane.
-            if let Ok((Some(ProtocolType::Sixel), _, _)) = &result {
-                tmux_sixel = tmux_client_has_sixel();
+            // tmux answers DA1 itself with sixel (4) when it was built with it, and the wrapped
+            // DA1 reached the terminal underneath. If both support sixel, tmux draws them
+            // itself, and plain sixels are better than wrapped ones: tmux then clips, scrolls
+            // and redraws them with the pane.
+            if tmux_has_sixel && let Ok((Some(ProtocolType::Sixel), _, _)) = &result {
+                tmux_sixel = true;
             }
         }
 
@@ -392,7 +393,8 @@ impl Picker {
     }
 
     /// Whether sixels are left to tmux instead of being wrapped for its passthrough: tmux was
-    /// built with sixel support and the terminal it is attached to supports sixel too.
+    /// built with sixel support (it answers DA1 with sixel) and the terminal underneath
+    /// supports sixel too.
     pub fn tmux_renders_sixel(&self) -> bool {
         self.tmux_sixel
     }
@@ -603,28 +605,6 @@ fn enable_tmux_passthrough() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .and_then(|mut child| child.wait()); // wait(), for the option to be set before the query.
-}
-
-/// Whether tmux itself renders sixel images, for the client that this pane is shown in. tmux
-/// 3.4 or newer lists `sixel` in the term features of a client when it was built with sixel
-/// support, and the terminal supports it. Older versions leave the format empty.
-fn tmux_client_has_sixel() -> bool {
-    let mut cmd = std::process::Command::new("tmux");
-    cmd.args(["display-message", "-p"]);
-    if let Ok(pane) = std::env::var("TMUX_PANE") {
-        cmd.args(["-t", &pane]);
-    }
-    cmd.arg("#{client_termfeatures}")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cmd.output()
-        .map(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .split(',')
-                .any(|feature| feature == "sixel")
-        })
-        .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
