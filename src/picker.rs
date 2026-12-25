@@ -124,9 +124,6 @@ pub struct Picker {
     #[cfg_attr(feature = "serde", serde(with = "rgba"))]
     background_color: Option<Rgba<u8>>,
     pub(crate) is_tmux: bool,
-    /// tmux renders sixels itself, so they must not be wrapped for passthrough.
-    #[cfg_attr(feature = "serde", serde(default))]
-    tmux_sixel: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     kitty_config: KittyConfig,
     #[cfg_attr(feature = "serde", serde(default))]
@@ -259,7 +256,7 @@ impl Picker {
         // its answer to one of the queries, and in that case the queries are repeated, wrapped in
         // tmux's passthrough escape, so that the terminal gets them.
         let mut is_tmux = false;
-        let mut tmux_sixel = false;
+        let mut tmux_renders_sixel = false;
         let mut result = query_with_timeout(false, &options);
         if let Ok((_, _, caps)) = &result
             && caps.contains(&Capability::Tmux)
@@ -274,9 +271,10 @@ impl Picker {
             // tmux answers DA1 itself with sixel (4) when it was built with it, and the wrapped
             // DA1 reached the terminal underneath. If both support sixel, tmux draws them
             // itself, and plain sixels are better than wrapped ones: tmux then clips, scrolls
-            // and redraws them with the pane.
+            // and redraws them with the pane. So there is nothing to pass through.
             if tmux_has_sixel && let Ok((Some(ProtocolType::Sixel), _, _)) = &result {
-                tmux_sixel = true;
+                tmux_renders_sixel = true;
+                is_tmux = false;
             }
         }
 
@@ -296,10 +294,14 @@ impl Picker {
                     background_color: None,
                     protocol_type,
                     is_tmux,
-                    tmux_sixel,
                     kitty_config,
                     clear_area: ClearArea::default(),
-                    sixel_cursor: cursor_after_sixel(&caps),
+                    // The cursor is tmux's then, not that of the terminal that answered XTVERSION.
+                    sixel_cursor: if tmux_renders_sixel {
+                        CursorAfterSixel::Unknown
+                    } else {
+                        cursor_after_sixel(&caps)
+                    },
                 };
                 Ok((picker, caps))
             }
@@ -331,7 +333,7 @@ impl Picker {
 
     /// Create a picker that is guaranteed to only work with Halfblocks.
     ///
-    /// Nothing is queried, so tmux is not detected: [Picker::tmux_detected] is `false`. Use
+    /// Nothing is queried, so tmux is not enabled: [Picker::tmux_enabled] is `false`. Use
     /// [Picker::from_query_stdio] instead if another protocol is going to be set later on.
     ///
     /// # Example
@@ -348,7 +350,6 @@ impl Picker {
             background_color: None,
             protocol_type: ProtocolType::Halfblocks,
             is_tmux: false,
-            tmux_sixel: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
@@ -383,20 +384,16 @@ impl Picker {
         self.font_size
     }
 
-    /// Whether the terminal query found this app to be running inside tmux, which answers one of
-    /// the queries itself.
+    /// Whether images are wrapped in tmux's passthrough escape: the terminal query found this app
+    /// to be running inside tmux, which answers one of the queries itself.
+    ///
+    /// Sixels are the exception: if tmux and the terminal underneath both support them, tmux draws
+    /// them itself, and then this is `false`.
     ///
     /// Always `false` for [Picker::halfblocks], which queries nothing, and for a
     /// [Picker::from_query_stdio] where the terminal did not answer at all.
-    pub fn tmux_detected(&self) -> bool {
+    pub fn tmux_enabled(&self) -> bool {
         self.is_tmux
-    }
-
-    /// Whether sixels are left to tmux instead of being wrapped for its passthrough: tmux was
-    /// built with sixel support (it answers DA1 with sixel) and the terminal underneath
-    /// supports sixel too.
-    pub fn tmux_renders_sixel(&self) -> bool {
-        self.tmux_sixel
     }
 
     /// Set the background color, as an opaque RGB color. `None` is the default, transparent black.
@@ -544,15 +541,9 @@ impl Picker {
 
     pub(crate) fn sixel_options(&self) -> SixelOptions {
         SixelOptions {
-            // tmux draws the sixels itself, no passthrough. The cursor is then tmux's, not the
-            // terminal's that was queried, so it is saved and restored.
-            is_tmux: self.is_tmux && !self.tmux_sixel,
+            is_tmux: self.is_tmux,
             clear_area: self.clear_area,
-            cursor: if self.tmux_sixel {
-                CursorAfterSixel::Unknown
-            } else {
-                self.sixel_cursor
-            },
+            cursor: self.sixel_cursor,
         }
     }
 
@@ -586,7 +577,6 @@ static DEFAULT_PICKER: Picker = Picker {
     background_color: None,
     protocol_type: ProtocolType::Halfblocks,
     is_tmux: false,
-    tmux_sixel: false,
     kitty_config: KittyConfig {
         compress: false,
         shared_memory: false,
@@ -1224,7 +1214,7 @@ mod tests {
         assert!(wrapped.starts_with("\x1bPtmux;"), "{wrapped:?}");
         assert!(!wrapped.contains("\x1b\x1b[>c"), "{wrapped:?}");
         assert!(wrapped.contains("\x1b\x1b[>q"), "{wrapped:?}");
-        assert!(picker.tmux_detected());
+        assert!(picker.tmux_enabled());
         assert!(caps.contains(&Capability::Tmux));
         assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
         assert_eq!(
@@ -1266,7 +1256,7 @@ mod tests {
         let (data, _master) = terminal.join().unwrap();
 
         assert!(!data.contains("\x1bPtmux;"), "{data:?}");
-        assert!(!picker.tmux_detected());
+        assert!(!picker.tmux_enabled());
         assert!(!caps.contains(&Capability::Tmux));
         assert_eq!(picker.protocol_type(), ProtocolType::Sixel);
         assert_eq!(
@@ -1287,7 +1277,6 @@ mod tests {
             protocol_type,
             background_color: None,
             is_tmux: false,
-            tmux_sixel: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
@@ -1453,25 +1442,12 @@ mod tests {
     }
 
     #[test]
-    fn test_sixel_is_not_wrapped_when_tmux_renders_it() {
-        let mut picker = Picker::halfblocks();
-        picker.is_tmux = true;
-        assert!(picker.sixel_options().is_tmux);
-        picker.tmux_sixel = true;
-        assert!(!picker.sixel_options().is_tmux);
-        assert_eq!(picker.sixel_options().cursor, CursorAfterSixel::Unknown);
-        // Other protocols still need the passthrough.
-        assert!(picker.is_tmux);
-    }
-
-    #[test]
     fn test_to_halfblocks_keeps_the_rest_of_the_picker() {
         let mut picker = Picker {
             font_size: FontSize::new(9, 18),
             protocol_type: ProtocolType::Kitty,
             background_color: None,
             is_tmux: true,
-            tmux_sixel: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
@@ -1484,7 +1460,7 @@ mod tests {
             (halfblocks.font_size().width, halfblocks.font_size().height),
             (9, 18)
         );
-        assert!(halfblocks.tmux_detected());
+        assert!(halfblocks.tmux_enabled());
         assert_eq!(halfblocks.background_color, picker.background_color);
         // The original is untouched.
         assert_eq!(picker.protocol_type(), ProtocolType::Kitty);
@@ -1579,21 +1555,20 @@ mod tests {
     }
 
     #[test]
-    fn test_tmux_detected_reflects_is_tmux() {
+    fn test_tmux_enabled_reflects_is_tmux() {
         let mut picker = Picker {
             font_size: FontSize::new(10, 20),
             protocol_type: ProtocolType::Kitty,
             background_color: None,
             is_tmux: true,
-            tmux_sixel: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
         };
-        assert!(picker.tmux_detected());
+        assert!(picker.tmux_enabled());
 
         picker.is_tmux = false;
-        assert!(!picker.tmux_detected());
+        assert!(!picker.tmux_enabled());
     }
 
     #[test]
