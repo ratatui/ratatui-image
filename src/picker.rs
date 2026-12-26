@@ -72,8 +72,8 @@ pub enum Capability {
     /// `WezTerm 20240203-110809-5046fc22`.
     ///
     /// The format is up to the terminal. Some protocol choices are made based on it, such as not
-    /// using kitty graphics in WezTerm, Konsole, contour and iTerm2, and not using sixel or iTerm2
-    /// images in Konsole.
+    /// using kitty graphics in WezTerm, Konsole, contour and iTerm2, not using sixel or iTerm2
+    /// images in Konsole, and not using kitty or iTerm2 images in Zellij.
     XtVersion(String),
     /// A reply that was not recognized as a response to the built-in queries, as received. See
     /// [`cap_parser::QueryStdioOptions::extra_queries`] on how to make custom queries and get the
@@ -691,6 +691,13 @@ fn blacklisted_by_terminal(
                 // Erases unrelated images to the right: https://bugs.kde.org/show_bug.cgi?id=529857
                 // Erases extra cell to the right: https://bugs.kde.org/show_bug.cgi?id=529742
                 blacklist_protocols.push(ProtocolType::Sixel);
+                blacklist_protocols.push(ProtocolType::Iterm2);
+            }
+            // Zellij answers XTVERSION itself, hiding the terminal underneath. It drops the Kitty
+            // and iTerm2 image data but still passes the unicode placeholders through, which
+            // leaves colored blocks. It only supports sixel.
+            if name.starts_with("Zellij(") {
+                blacklist_protocols.push(ProtocolType::Kitty);
                 blacklist_protocols.push(ProtocolType::Iterm2);
             }
             // These terminals do implement Kitty, but not the unicode-placeholders part.
@@ -1866,6 +1873,29 @@ mod tests {
             Response::Status,
         ];
         assert_eq!(proto_of(responses, &[]), Some(ProtocolType::Iterm2));
+    }
+
+    #[test]
+    fn test_xtversion_of_zellij_blacklists_kitty_and_iterm2() {
+        let xtversion = Response::XtVersion("Zellij(4600)".to_string());
+        let with_sixel = vec![
+            Response::Kitty,
+            Response::Sixel,
+            xtversion.clone(),
+            Response::Status,
+        ];
+        assert_eq!(proto_of(with_sixel, &[]), Some(ProtocolType::Sixel));
+        let without_sixel = vec![
+            Response::Kitty,
+            Response::Iterm2CellSize {
+                width: 7.0,
+                height: 14.0,
+                scale: Some(1.0),
+            },
+            xtversion,
+            Response::Status,
+        ];
+        assert_eq!(proto_of(without_sixel, &[]), None);
     }
 
     #[test]
