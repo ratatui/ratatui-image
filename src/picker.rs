@@ -510,9 +510,18 @@ impl Picker {
         match resize.needs_resize(&image, Some(desired), self.font_size, None, size, false) {
             Some(area) => {
                 let image = resize.resize(&image, self.font_size, area, self.background_color);
-                (image, area)
+                (self.fit_sixel_bands(image), area)
             }
-            None => (image, desired),
+            None => (self.fit_sixel_bands(image), desired),
+        }
+    }
+
+    /// For sixel, the image must not be higher than the bands of 6 pixels that fit in its cells,
+    /// see [`SixelOptions::whole_bands`].
+    fn fit_sixel_bands(&self, image: DynamicImage) -> DynamicImage {
+        match self.protocol_type {
+            ProtocolType::Sixel => self.sixel_options().fit_bands(image),
+            _ => image,
         }
     }
 
@@ -1543,6 +1552,27 @@ mod tests {
         json.as_object_mut().unwrap().remove("sixel_cursor");
         let loaded: Picker = serde_json::from_value(json).unwrap();
         assert_eq!(loaded.sixel_cursor, CursorAfterSixel::Unknown);
+    }
+
+    #[test]
+    fn test_new_protocol_fits_sixel_bands_in_its_cells() {
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 28);
+        picker.protocol_type = ProtocolType::Sixel;
+        picker.sixel_whole_bands = true;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(100, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(10, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert_eq!(sixel.size, Size::new(10, 16));
+        assert!(
+            sixel.data.contains("\"1;1;100;444"),
+            "{}",
+            &sixel.data[..40]
+        );
     }
 
     #[test]

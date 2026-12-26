@@ -63,14 +63,7 @@ impl Sixel {
         options: SixelOptions,
     ) -> Result<Self> {
         let clears_area = options.clear_area.needed(&image);
-        let cropped;
-        let drawn = if options.whole_bands && image.height() > 6 && image.height() % 6 != 0 {
-            cropped = image.crop_imm(0, 0, image.width(), image.height() / 6 * 6);
-            &cropped
-        } else {
-            &image
-        };
-        let mut data = encode(drawn, size, options.is_tmux, clears_area)?;
+        let mut data = encode(&image, size, options.is_tmux, clears_area)?;
         if size.width == 1 {
             let rows = u32::from(size.height.max(1));
             debug_assert!(
@@ -80,7 +73,7 @@ impl Sixel {
             let font_height = image.height() / rows;
             data = options.restore_cursor(
                 &data,
-                drawn.height(),
+                image.height(),
                 u16::try_from(font_height).unwrap_or(u16::MAX),
             );
         }
@@ -228,6 +221,16 @@ pub struct SixelOptions {
 }
 
 impl SixelOptions {
+    /// The image as it must be for [`SixelOptions::whole_bands`]: as high as the bands of 6 pixels
+    /// that fit in it. Any other image is returned as it is.
+    pub(crate) fn fit_bands(&self, image: DynamicImage) -> DynamicImage {
+        if self.whole_bands && image.height() > 6 && image.height() % 6 != 0 {
+            image.crop_imm(0, 0, image.width(), image.height() / 6 * 6)
+        } else {
+            image
+        }
+    }
+
     /// The `data` of a sixel image with what puts the cursor back at the first cell. The image is
     /// `pixel_height` pixels high, in cells of `font_height` pixels.
     ///
@@ -304,6 +307,7 @@ impl ProtocolTrait for StatefulSixel {
 
 impl StatefulProtocolTrait for StatefulSixel {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
+        let img = self.options.fit_bands(img);
         self.sixel = Sixel::with_options(img, size, self.options)?;
         Ok(())
     }
@@ -330,18 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn test_whole_bands_leave_out_the_partial_last_band() {
+    fn test_fit_bands_leaves_out_the_partial_last_band() {
         let image =
             || DynamicImage::ImageRgba8(RgbaImage::from_pixel(10, 28, Rgba([9, 99, 199, 255])));
-        let size = Size::new(1, 1);
-        let kept = Sixel::with_options(image(), size, SixelOptions::default()).unwrap();
         let whole = SixelOptions {
             whole_bands: true,
             ..SixelOptions::default()
         };
-        let whole = Sixel::with_options(image(), size, whole).unwrap();
-        assert_eq!(raster_height(&kept), 28);
-        assert_eq!(raster_height(&whole), 24);
+        assert_eq!(whole.fit_bands(image()).height(), 24);
+        assert_eq!(SixelOptions::default().fit_bands(image()).height(), 28);
+        let sixel = Sixel::with_options(whole.fit_bands(image()), Size::new(1, 1), whole).unwrap();
+        assert_eq!(raster_height(&sixel), 24);
     }
 
     fn restored(cursor: CursorAfterSixel, is_tmux: bool, height: u32, ch: u16) -> String {
