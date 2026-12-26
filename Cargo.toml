@@ -87,6 +87,10 @@ name = "sixel_cursor"
 required-features = ["crossterm"]
 
 [[example]]
+name = "sixel_fill"
+required-features = ["crossterm"]
+
+[[example]]
 name = "sixel_cursor_probe"
 required-features = ["crossterm"]
 

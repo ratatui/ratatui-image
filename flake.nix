@@ -133,6 +133,18 @@
           '';
         });
 
+      ratatui-sixel-fill = craneLib.buildPackage (commonArgs
+        // chafaBuildArgs
+        // {
+          inherit cargoArtifacts;
+          pname = "sixel-fill";
+          cargoExtraArgs = "--example sixel_fill --no-default-features --features chafa-static,image-defaults,crossterm";
+          installPhaseCommand = ''
+            mkdir -p $out/bin
+            cp target/release/examples/sixel_fill $out/bin/
+          '';
+        });
+
       ratatui-sixel-cursor-probe = craneLib.buildPackage (commonArgs
         // chafaBuildArgs
         // {
@@ -215,6 +227,7 @@
           demo = ratatui-demo;
           sixel-cursor = ratatui-sixel-cursor;
           sixel-cursor-probe = ratatui-sixel-cursor-probe;
+          sixel-fill = ratatui-sixel-fill;
         }
         # The windows cross build needs wine, which nixpkgs only provides on linux.
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

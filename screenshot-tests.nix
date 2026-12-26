@@ -10,8 +10,10 @@ let
   # `terminalProcess` is a pattern for `pkill -f` that matches the terminal, with a bracket in it
   # like `[k]onsole` so that it does not match itself. If it is set, the terminal is killed and
   # started again for a screenshot of the `sixel_cursor` example, which shows where the cursor ends
-  # up after sixels and iTerm2 images, as `cursor-<terminal>.png`. Wrapped programs have another
-  # name than the one that was started, so the name of the process would not work.
+  # up after sixels and iTerm2 images, as `cursor-<terminal>.png`, and again for the `sixel_fill`
+  # example, with sixels down to the last row of the screen, as `fill-<terminal>.png`. Wrapped
+  # programs have another name than the one that was started, so the name of the process would not
+  # work.
   #
   # `runProbe` is false for the terminals where the probe does not finish.
   #
@@ -131,6 +133,31 @@ let
           machine.succeed("sleep 5")
           machine.screenshot("cursor-${terminal}")
           print("Screenshot saved to test output directory as cursor-${terminal}.png")
+
+      # Sixel images that fill the screen down to its last row, to see them scroll it or not.
+      with subtest("fill screenshot"):
+        machine.succeed("pkill -x sixel_cursor || true")
+        machine.succeed("pkill -f '${terminalProcess}' || true")
+        machine.succeed("sleep 2")
+        machine.succeed("rm -f /tmp/fill-ready")
+        machine.succeed("""
+          systemd-run --uid=test --setenv=XDG_RUNTIME_DIR=/run/user/1000 \
+            --setenv=WAYLAND_DISPLAY=wayland-1 \
+            --setenv=LIBGL_ALWAYS_SOFTWARE=1 \
+            --setenv=QT_QPA_PLATFORM="wayland" \
+            --setenv=RUST_BACKTRACE=full \
+            ${if xwayland then "--setenv=DISPLAY=:0" else ""} \
+            --working-directory=/tmp/test-assets \
+            -- ${runIn "${self.packages.${system}.sixel-fill}/bin/sixel_fill --tmp-ready"}
+        """)
+        try:
+          machine.wait_until_succeeds("test -f /tmp/fill-ready", timeout=30)
+        except Exception as e:
+          print(f"/tmp/fill-ready not found within timeout: {e}")
+        finally:
+          machine.succeed("sleep 5")
+          machine.screenshot("fill-${terminal}")
+          print("Screenshot saved to test output directory as fill-${terminal}.png")
       '' else ""}
 
       # Where this terminal leaves the cursor after a sixel. This is the same terminal, started
