@@ -173,6 +173,21 @@ let
     setup = "echo 'set -g allow-passthrough on' > /home/test/.tmux.conf" + (if args ? setup then " && ${args.setup}" else "");
   });
 
+  # zellij from main, for fixes that are not in a release yet.
+  zellijMain = pkgs.zellij.overrideAttrs (old: rec {
+    version = "main-f9f665b";
+    src = pkgs.fetchFromGitHub {
+      owner = "zellij-org";
+      repo = "zellij";
+      rev = "f9f665b2fd9246c91a6071ac755ba2aca4de28fe";
+      hash = "sha256-UjCJ1Vkjg/sO0ms/CfHeg/0VD/GCoaV4McLfKy7eUHA=";
+    };
+    cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+      inherit src;
+      hash = "sha256-jOCp2n1BbYd+yzBaAAtFc5JlTL0wba/FPYkg+LBolSQ=";
+    };
+  });
+
   # The same, with zellij. The program runs in a borderless command pane of a layout without bars.
   zellijRun = pkgs.writeShellScript "zellij-run" ''
     ${pkgs.ncurses}/bin/infocmp "$TERM" >/dev/null 2>&1 || export TERM=xterm-256color
@@ -184,7 +199,7 @@ let
         }
     }
     EOF
-    exec ${pkgs.zellij}/bin/zellij --layout "$layout"
+    exec ${zellijMain}/bin/zellij --layout "$layout"
   '';
 
   # Without this, zellij starts with a welcome card for its desktop integration.
@@ -202,7 +217,7 @@ let
     terminal = "${args.terminal}-zellij";
     runProbe = false; # the probe hangs waiting for the cursor position after a sixel in zellij
     runIn = program: args.runIn "${zellijRun} ${program}";
-    terminalPackages = args.terminalPackages ++ [ pkgs.zellij ];
+    terminalPackages = args.terminalPackages ++ [ zellijMain ];
     setup = "mkdir -p /home/test/.config/zellij && (echo 'show_startup_tips false'; echo 'show_release_notes false'; echo 'pane_frames false') > /home/test/.config/zellij/config.kdl && mkdir -p /home/test/.local/share/zellij && cp ${zellijState} /home/test/.local/share/zellij/desktop_integration.json && chown -R test /home/test/.config /home/test/.local" + (if args ? setup then " && ${args.setup}" else "");
   });
 
