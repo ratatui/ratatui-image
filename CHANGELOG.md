@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.5](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.4...v13.0.0-rc.5) - 2026-12-26
+
+### Fixed
+
+- *(iterm2)* put the cursor right after images, and sync it first under tmux
+- *(sliced)* keep the partly filled last sixel band
+
+### Other
+
+- *(screenshots)* run every terminal's screenshot test inside zellij too
+- *(screenshots)* link the master screenshot under every diff image
+- *(screenshots)* run every terminal's screenshot test inside tmux too
+
 ## [13.0.0-rc.4](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.3...v13.0.0-rc.4) - 2026-12-24
 
 ### Fixed
