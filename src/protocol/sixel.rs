@@ -63,7 +63,14 @@ impl Sixel {
         options: SixelOptions,
     ) -> Result<Self> {
         let clears_area = options.clear_area.needed(&image);
-        let mut data = encode(&image, size, options.is_tmux, clears_area)?;
+        let cropped;
+        let drawn = if options.whole_bands && image.height() > 6 && image.height() % 6 != 0 {
+            cropped = image.crop_imm(0, 0, image.width(), image.height() / 6 * 6);
+            &cropped
+        } else {
+            &image
+        };
+        let mut data = encode(drawn, size, options.is_tmux, clears_area)?;
         if size.width == 1 {
             let rows = u32::from(size.height.max(1));
             debug_assert!(
@@ -73,7 +80,7 @@ impl Sixel {
             let font_height = image.height() / rows;
             data = options.restore_cursor(
                 &data,
-                image.height(),
+                drawn.height(),
                 u16::try_from(font_height).unwrap_or(u16::MAX),
             );
         }
@@ -210,6 +217,14 @@ pub struct SixelOptions {
     /// Anything but [`CursorAfterSixel::Unknown`] needs an image to be as big as its cells at the
     /// terminal's font size, to know how many rows the image covers.
     pub cursor: CursorAfterSixel,
+    /// Never draw below the cells of the image: leave out the pixels of the last band of 6 that
+    /// would not fit in them. The terminal then draws what the image is, and not up to 5 pixels
+    /// more, into a row that is not the image's.
+    ///
+    /// Zellij needs this: it counts the row of the extra pixels as part of the image, and erases it
+    /// when it draws the cells around the image, which leaves holes in what is drawn next to it,
+    /// and scrolls the screen when the image is at the bottom of it.
+    pub whole_bands: bool,
 }
 
 impl SixelOptions {
@@ -299,6 +314,35 @@ mod tests {
     use ratatui::layout::Size;
 
     use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, wrap};
+    use image::{DynamicImage, Rgba, RgbaImage};
+
+    fn raster_height(sixel: &Sixel) -> u32 {
+        let attrs = sixel.data.split('\"').nth(1).expect("raster attributes");
+        attrs
+            .split(';')
+            .nth(3)
+            .unwrap()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_whole_bands_leave_out_the_partial_last_band() {
+        let image =
+            || DynamicImage::ImageRgba8(RgbaImage::from_pixel(10, 28, Rgba([9, 99, 199, 255])));
+        let size = Size::new(1, 1);
+        let kept = Sixel::with_options(image(), size, SixelOptions::default()).unwrap();
+        let whole = SixelOptions {
+            whole_bands: true,
+            ..SixelOptions::default()
+        };
+        let whole = Sixel::with_options(image(), size, whole).unwrap();
+        assert_eq!(raster_height(&kept), 28);
+        assert_eq!(raster_height(&whole), 24);
+    }
 
     fn restored(cursor: CursorAfterSixel, is_tmux: bool, height: u32, ch: u16) -> String {
         SixelOptions {

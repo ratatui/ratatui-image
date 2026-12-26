@@ -130,6 +130,8 @@ pub struct Picker {
     clear_area: ClearArea,
     #[cfg_attr(feature = "serde", serde(default))]
     sixel_cursor: CursorAfterSixel,
+    #[cfg_attr(feature = "serde", serde(default))]
+    sixel_whole_bands: bool,
 }
 
 /// Whether sixel and iTerm2 images erase the cells behind them first, see
@@ -287,6 +289,7 @@ impl Picker {
                     kitty_config,
                     clear_area: ClearArea::default(),
                     sixel_cursor: cursor_after_sixel(&caps),
+                    sixel_whole_bands: sixel_whole_bands(&caps),
                 };
                 Ok((picker, caps))
             }
@@ -338,6 +341,7 @@ impl Picker {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_whole_bands: false,
         }
     }
 
@@ -526,6 +530,7 @@ impl Picker {
             is_tmux: self.is_tmux,
             clear_area: self.clear_area,
             cursor: self.sixel_cursor,
+            whole_bands: self.sixel_whole_bands,
         }
     }
 
@@ -566,6 +571,7 @@ static DEFAULT_PICKER: Picker = Picker {
     },
     clear_area: ClearArea::Alpha,
     sixel_cursor: CursorAfterSixel::Unknown,
+    sixel_whole_bands: false,
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -675,6 +681,13 @@ fn cursor_after_sixel(caps: &[Capability]) -> CursorAfterSixel {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// Whether sixel images must not have a partly filled last band: in Zellij, see
+/// [`SixelOptions::whole_bands`].
+fn sixel_whole_bands(caps: &[Capability]) -> bool {
+    caps.iter()
+        .any(|cap| matches!(cap, Capability::XtVersion(name) if name.starts_with("Zellij(")))
 }
 
 /// The blacklist, plus the protocols that are known to be broken in the terminal that answered
@@ -1034,7 +1047,7 @@ fn poll_stdin(timeout_ms: i32, charbuf: &mut [u8; STDIN_READ_SIZE]) -> Result<us
 
 #[cfg(test)]
 mod tests {
-    use crate::picker::cursor_after_sixel;
+    use crate::picker::{cursor_after_sixel, sixel_whole_bands};
     use std::assert_eq;
 
     use crate::protocol::kitty::KittyOptions;
@@ -1268,6 +1281,7 @@ mod tests {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_whole_bands: false,
         };
         picker.set_background_color(background);
         picker.set_clear_area(clear_area);
@@ -1446,6 +1460,7 @@ mod tests {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_whole_bands: false,
         };
         picker.set_background_color(Some((1, 2, 3)));
 
@@ -1531,6 +1546,14 @@ mod tests {
     }
 
     #[test]
+    fn test_whole_sixel_bands_in_zellij_only() {
+        let whole = |name: &str| sixel_whole_bands(&[Capability::XtVersion(name.into())]);
+        assert!(whole("Zellij(4600)"));
+        assert!(!whole("foot(1.20.2)"));
+        assert!(!sixel_whole_bands(&[Capability::Sixel]));
+    }
+
+    #[test]
     fn test_cursor_after_sixel_from_xtversion() {
         let cursor = |name: &str| cursor_after_sixel(&[Capability::XtVersion(name.into())]);
         assert_eq!(cursor("foot(1.28.0)"), CursorAfterSixel::LastBandRow);
@@ -1559,6 +1582,7 @@ mod tests {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_whole_bands: false,
         };
         assert!(picker.tmux_detected());
 
