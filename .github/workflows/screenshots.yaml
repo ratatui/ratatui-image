@@ -47,6 +47,21 @@ jobs:
           cursor_list=$(ls cursor-screenshots | sed 's/cursor-//' | tr '\n' ' ')
           echo "list=$cursor_list" >> $GITHUB_OUTPUT
 
+      - name: Download fill screenshot artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fill-*
+          path: fill-screenshots
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Get terminal list of fill screenshots
+        id: fill-terminals
+        run: |
+          mkdir -p fill-screenshots
+          fill_list=$(ls fill-screenshots | sed 's/fill-//' | tr '\n' ' ')
+          echo "list=$fill_list" >> $GITHUB_OUTPUT
+
       - name: Check for terminal changes
         id: terminal-changes
         run: |
@@ -95,6 +110,11 @@ jobs:
           for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
             echo "Downloading reference cursor screenshot for ${terminal}..."
             curl -f -L "${BASE_URL}/cursor-${terminal}.png" -o "reference-screenshots/cursor-${terminal}.png" || echo "No reference cursor screenshot found for ${terminal}"
+          done
+
+          for terminal in ${{ steps.fill-terminals.outputs.list }}; do
+            echo "Downloading reference fill screenshot for ${terminal}..."
+            curl -f -L "${BASE_URL}/fill-${terminal}.png" -o "reference-screenshots/fill-${terminal}.png" || echo "No reference fill screenshot found for ${terminal}"
           done
 
       - name: Create image diffs
@@ -151,6 +171,25 @@ jobs:
             fi
           done
 
+      - name: Create fill image diffs
+        run: |
+          mkdir -p diffs
+
+          for terminal in ${{ steps.fill-terminals.outputs.list }}; do
+            if [ -f "fill-screenshots/fill-${terminal}/fill-${terminal}.png" ] && [ -f "reference-screenshots/fill-${terminal}.png" ]; then
+              echo "Creating fill diff for ${terminal}..."
+              set +e
+              ./dify "reference-screenshots/fill-${terminal}.png" "fill-screenshots/fill-${terminal}/fill-${terminal}.png"
+              echo "Difference amount for ${terminal}: $?"
+              set -e
+              if [ -f "diff.png" ]; then
+                mv diff.png "diffs/fill-diff-${terminal}.png"
+              fi
+            else
+              echo "Missing fill screenshot or reference for ${terminal}, skipping diff"
+            fi
+          done
+
       - name: Organize screenshots for deployment
         run: |
           mkdir -p pages
@@ -178,6 +217,14 @@ jobs:
             cp "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png" "pages/cursor-${terminal}.png"
             if [ -f "diffs/cursor-diff-${terminal}.png" ]; then
               cp "diffs/cursor-diff-${terminal}.png" "pages/cursor-diff-${terminal}.png"
+            fi
+          done
+
+          # The fill screenshots and their diffs
+          for terminal in ${{ steps.fill-terminals.outputs.list }}; do
+            cp "fill-screenshots/fill-${terminal}/fill-${terminal}.png" "pages/fill-${terminal}.png"
+            if [ -f "diffs/fill-diff-${terminal}.png" ]; then
+              cp "diffs/fill-diff-${terminal}.png" "pages/fill-diff-${terminal}.png"
             fi
           done
 
@@ -240,8 +287,15 @@ jobs:
             echo "" >> comment_body.txt
           fi
 
-          echo "<details><summary>Screenshots from all terminal emulators:</summary>" >> comment_body.txt
-          echo "" >> comment_body.txt
+          # Each section is a details of its own
+          open_section() {
+            echo "<details><summary>$1</summary>" >> comment_body.txt
+            echo "" >> comment_body.txt
+          }
+          close_section() {
+            echo "</details>" >> comment_body.txt
+            echo "" >> comment_body.txt
+          }
 
           add_terminal() {
             local terminal="$1"
@@ -264,33 +318,34 @@ jobs:
           }
 
           # The terminals by themselves first, then the same ones running tmux and zellij
+          open_section "Screenshots from all terminal emulators"
           for terminal in $terminal_list; do
             case "$terminal" in *-tmux|*-zellij) ;; *) add_terminal "$terminal" ;; esac
           done
+          close_section
 
           tmux_list=$(for terminal in $terminal_list; do case "$terminal" in *-tmux) echo "$terminal" ;; esac; done)
           if [ -n "$tmux_list" ]; then
-            echo "## Same terminals, with the demo running inside of tmux" >> comment_body.txt
-            echo "" >> comment_body.txt
+            open_section "Same terminals, with the demo running inside of tmux"
             for terminal in $tmux_list; do
               add_terminal "$terminal"
             done
+            close_section
           fi
 
           zellij_list=$(for terminal in $terminal_list; do case "$terminal" in *-zellij) echo "$terminal" ;; esac; done)
           if [ -n "$zellij_list" ]; then
-            echo "## Same terminals, with the demo running inside of zellij" >> comment_body.txt
-            echo "" >> comment_body.txt
+            open_section "Same terminals, with the demo running inside of zellij"
             for terminal in $zellij_list; do
               add_terminal "$terminal"
             done
+            close_section
           fi
 
-          # The cursor tests are at the end, in the same details
+          # The cursor tests
           cursor_list="${{ steps.cursor-terminals.outputs.list }}"
           if [ -n "$(echo $cursor_list)" ]; then
-            echo "## Cursor movement tests" >> comment_body.txt
-            echo "" >> comment_body.txt
+            open_section "Cursor movement tests"
             echo "Images (sixel, or iTerm2 in the terminals that use that) that are one, two and three columns wide, with a bar right of each, drawn into a buffer that is copied into the terminal at an offset. The bars must be right of the images, in all three sections." >> comment_body.txt
             echo "" >> comment_body.txt
 
@@ -311,9 +366,35 @@ jobs:
                 echo "" >> comment_body.txt
               fi
             done
+            close_section
           fi
 
-          echo "</details>" >> comment_body.txt
+          # The fill tests, after the cursor tests
+          fill_list="${{ steps.fill-terminals.outputs.list }}"
+          if [ -n "$(echo $fill_list)" ]; then
+            open_section "Sixel fill tests"
+            echo "Sixel images that fill the whole terminal: left as high as the terminal, right 5 pixels less high. Both must have a complete white border, with a red band above the bottom border: if the top border is gone, the screen was scrolled." >> comment_body.txt
+            echo "" >> comment_body.txt
+
+            for terminal in $fill_list; do
+              echo "### ${terminal}" >> comment_body.txt
+              echo "![${terminal} fill screenshot](${BASE_URL}/fill-${terminal}.png)" >> comment_body.txt
+              echo "" >> comment_body.txt
+
+              diff_url="${BASE_URL}/fill-diff-${terminal}.png"
+              if curl -f -s -I "$diff_url" > /dev/null 2>&1; then
+                echo "**Image diff vs master:**" >> comment_body.txt
+                echo "![${terminal} fill diff]($diff_url)" >> comment_body.txt
+                echo "" >> comment_body.txt
+                echo "[Open the master screenshot](${MASTER_PAGE}#fill-${terminal})" >> comment_body.txt
+                echo "" >> comment_body.txt
+              else
+                echo "**No diff available** (no changes detected)" >> comment_body.txt
+                echo "" >> comment_body.txt
+              fi
+            done
+            close_section
+          fi
 
       - name: Comment on PR with all screenshots
         uses: marocchino/sticky-pull-request-comment@v2
@@ -361,6 +442,22 @@ jobs:
           cursor_list=$(ls cursor-screenshots | sed 's/cursor-//' | tr '\n' ' ')
           echo "list=$cursor_list" >> $GITHUB_OUTPUT
 
+      - name: Download fill screenshot artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fill-*
+          path: fill-screenshots
+          merge-multiple: false
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Get terminal list of fill screenshots
+        id: fill-terminals
+        run: |
+          mkdir -p fill-screenshots
+          fill_list=$(ls fill-screenshots | sed 's/fill-//' | tr '\n' ' ')
+          echo "list=$fill_list" >> $GITHUB_OUTPUT
+
       - name: Organize screenshots for Pages
         run: |
           mkdir -p pages/images
@@ -381,6 +478,11 @@ jobs:
           for terminal in ${{ steps.cursor-terminals.outputs.list }}; do
             cp "cursor-screenshots/cursor-${terminal}/cursor-${terminal}.png" "pages/images/cursor-${terminal}.png"
             echo "Copied cursor screenshot for ${terminal}"
+          done
+
+          for terminal in ${{ steps.fill-terminals.outputs.list }}; do
+            cp "fill-screenshots/fill-${terminal}/fill-${terminal}.png" "pages/images/fill-${terminal}.png"
+            echo "Copied fill screenshot for ${terminal}"
           done
 
           # Create an index page with timestamp
@@ -448,6 +550,16 @@ jobs:
               echo "<div class='terminal'>" >> pages/index.html
               echo "<h2 id=\"cursor-$terminal\">$terminal</h2>" >> pages/index.html
               echo "<img src='images/cursor-${terminal}.png' alt='$terminal cursor screenshot'>" >> pages/index.html
+              echo "</div>" >> pages/index.html
+            done
+          fi
+
+          if [ -n "$(echo ${{ steps.fill-terminals.outputs.list }})" ]; then
+            echo "<h1>Sixel fill tests</h1>" >> pages/index.html
+            for terminal in ${{ steps.fill-terminals.outputs.list }}; do
+              echo "<div class='terminal'>" >> pages/index.html
+              echo "<h2 id=\"fill-$terminal\">$terminal</h2>" >> pages/index.html
+              echo "<img src='images/fill-${terminal}.png' alt='$terminal fill screenshot'>" >> pages/index.html
               echo "</div>" >> pages/index.html
             done
           fi

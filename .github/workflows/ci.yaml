@@ -154,3 +154,11 @@ jobs:
           name: cursor-${{ matrix.terminal }}
           path: result/cursor-${{ matrix.terminal }}.png
           if-no-files-found: ignore
+
+      # The same terminals: sixel images down to the last row of the screen.
+      - name: Upload sixel fill screenshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fill-${{ matrix.terminal }}
+          path: result/fill-${{ matrix.terminal }}.png
+          if-no-files-found: ignore
