@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "ratatui-image"
-version = "13.0.0-rc.4"
+version = "13.0.0-rc.5"
 dependencies = [
  "base64-simd",
  "color-eyre",
