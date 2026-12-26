@@ -3,7 +3,7 @@ use crate::{
     FontSize, Resize,
     errors::Errors,
     picker::{Picker, ProtocolType},
-    protocol::{Protocol, ProtocolTrait, halfblocks::Halfblocks, kitty::Kitty},
+    protocol::{Protocol, ProtocolTrait, halfblocks::Halfblocks, kitty::Kitty, sixel::Sixel},
     sliced::sixel_slice::SlicedSixel,
 };
 use image::DynamicImage;
@@ -141,6 +141,20 @@ pub enum SlicedProtocol {
 }
 
 impl SlicedProtocol {
+    /// Slice a [`Sixel`] that is already encoded, without encoding the image again.
+    ///
+    /// The `sixel` must have been made for the same `picker`, for example with
+    /// [`Picker::new_protocol`] or [`Sixel::new`] with the picker's `is_tmux`: the picker tells
+    /// the font size, whether the data is wrapped for tmux, and where the terminal leaves the
+    /// cursor after an image.
+    pub fn from_sixel(picker: &Picker, sixel: Sixel) -> SlicedProtocol {
+        SlicedProtocol::Sixel(SlicedSixel::from_sixel(
+            sixel,
+            picker.font_size().height,
+            picker.sixel_options(),
+        ))
+    }
+
     /// Create a `SlicedProtocol` for the target [`ratatui::layout::Size`].
     ///
     /// If `size` is omitted, it will be calculated based on `dyn_img`'s image-pixel-size and
@@ -173,14 +187,7 @@ impl SlicedProtocol {
                 let Protocol::Sixel(sixel) = picker.new_protocol(dyn_img, size, resize)? else {
                     unreachable!("ProtocolType::Sixel must produce Protocol::Sixel");
                 };
-
-                let sliced = SlicedSixel::from_sixel(
-                    sixel,
-                    picker.font_size().height,
-                    picker.sixel_options(),
-                );
-
-                Ok(SlicedProtocol::Sixel(sliced))
+                Ok(SlicedProtocol::from_sixel(picker, sixel))
             }
             ProtocolType::Halfblocks => {
                 let Protocol::Halfblocks(halfblocks) =
@@ -746,6 +753,37 @@ mod sixel_slice {
                     assert!(!seq.contains("\x1b7") && !seq.contains("\x1b8"), "{case}");
                     assert!(!seq.contains("\x1b[C"), "{case}");
                 }
+            }
+        }
+
+        /// An encoded sixel is sliced the same as the one that `SlicedProtocol::new` makes.
+        #[test]
+        fn test_sliced_protocol_from_sixel_is_the_same_as_new() {
+            let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                16,
+                48,
+                image::Rgb([255, 0, 0]),
+            ));
+            let mut picker = Picker::halfblocks();
+            picker.set_protocol_type(ProtocolType::Sixel);
+            let size = Size::new(2, 3);
+            let font_size = picker.font_size();
+            let image = Resize::Fit(None).resize(&image, font_size, size, None);
+            let Protocol::Sixel(sixel) = picker.new_protocol_raw(image.clone(), size).unwrap()
+            else {
+                panic!("expected Protocol::Sixel");
+            };
+            let from_sixel = SlicedProtocol::from_sixel(&picker, sixel);
+            let from_new = SlicedProtocol::new(&picker, image, Some(size)).unwrap();
+            let (SlicedProtocol::Sixel(a), SlicedProtocol::Sixel(b)) = (from_sixel, from_new)
+            else {
+                panic!("expected SlicedProtocol::Sixel");
+            };
+            for (skip, drop) in [(0, 0), (1, 0), (0, 1)] {
+                assert_eq!(
+                    a.borrow_dependent().to_sequence(skip, drop, 2, 3),
+                    b.borrow_dependent().to_sequence(skip, drop, 2, 3)
+                );
             }
         }
 
