@@ -151,13 +151,15 @@ fn heights(fh: u32) -> Vec<u32> {
 fn raw_sixel(width: u32, painted: u32, declared: u32) -> String {
     let (full, rest) = (painted / 6, painted % 6);
     let mut sixel = format!("\x1bP9;1;0q\"1;1;{width};{declared}#0;2;100;0;0");
+    let mut bands = Vec::new();
     for _ in 0..full {
-        let _ = write!(sixel, "#0!{width}~$-");
+        bands.push(format!("#0!{width}~"));
     }
     if rest > 0 {
         let mask = char::from(63 + ((1u32 << rest) - 1) as u8);
-        let _ = write!(sixel, "#0!{width}{mask}$-");
+        bands.push(format!("#0!{width}{mask}"));
     }
+    sixel.push_str(&bands.join("-"));
     sixel.push_str("\x1b\\");
     sixel
 }
