@@ -278,7 +278,9 @@ let
     xterm-vt340 = {
       terminal = "xterm-vt340";
       terminalProcess = "[x]term";
-      runIn = program: "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 16 -e ${program}";
+      # Cells are 8x16 pixels. Sixel bands are 6 pixels high, so the cell height must not be a
+      # multiple of 6, or images never end in the middle of a band, and bugs with that go unseen.
+      runIn = program: "xterm -ti vt340 -fa \"Noto Sans Mono\" -fs 8 -e ${program}";
       terminalPackages = [ pkgs.xterm ];
       expectSixel = true;
       xwayland = true;
