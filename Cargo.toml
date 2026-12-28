@@ -27,7 +27,7 @@ chafa-static = ["dep:pkg-config"]
 [dependencies]
 image = { version = "^0.25.6", default-features = false, features = ["png"] }
 self_cell = "1.2.2"
-icy_sixel = { package = "icy_sixel_indexed", version = "0.7.0" }
+icy_sixel = { package = "icy_sixel_indexed", version = "0.7.2" }
 serde = { version = "^1.0", optional = true, features = ["derive"] }
 base64-simd = { version = "0.8" }
 # Kitty graphics transmission compression (`o=z`), which the protocol

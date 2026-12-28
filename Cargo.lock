@@ -1093,9 +1093,9 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "icy_sixel_indexed"
-version = "0.7.0"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73a25b00b7018b4765d8a2faea8e1d47ed26fe67d5bc8cc2b2fed6d812edd3a4"
+checksum = "297c6d65f4f6dded8c5ce8b6d223a1a55b7edaf90b690db13525b86159fc9ef5"
 dependencies = [
  "quantette",
  "thiserror 2.0.21",

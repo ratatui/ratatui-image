@@ -666,10 +666,9 @@ fn font_size_fallback() -> Option<FontSize> {
 fn cursor_after_sixel(caps: &[Capability]) -> CursorAfterSixel {
     caps.iter()
         .find_map(|cap| match cap {
-            Capability::XtVersion(name) if name.starts_with("foot(") => {
-                Some(CursorAfterSixel::LastBandRow)
-            }
-            Capability::XtVersion(name) if name.starts_with("XTerm(") => {
+            Capability::XtVersion(name)
+                if name.starts_with("foot(") || name.starts_with("XTerm(") =>
+            {
                 Some(CursorAfterSixel::LastRow)
             }
             _ => None,
@@ -1517,11 +1516,11 @@ mod tests {
     #[test]
     fn test_serde_picker_keeps_where_the_cursor_is_left_after_sixel() {
         let mut picker = Picker::halfblocks();
-        picker.sixel_cursor = CursorAfterSixel::LastBandRow;
+        picker.sixel_cursor = CursorAfterSixel::LastRow;
         let json = serde_json::to_value(&picker).unwrap();
-        assert_eq!(json["sixel_cursor"], "lastbandrow");
+        assert_eq!(json["sixel_cursor"], "lastrow");
         let loaded: Picker = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(loaded.sixel_cursor, CursorAfterSixel::LastBandRow);
+        assert_eq!(loaded.sixel_cursor, CursorAfterSixel::LastRow);
 
         // A picker serialized before the field existed.
         let mut json = json;
@@ -1533,7 +1532,7 @@ mod tests {
     #[test]
     fn test_cursor_after_sixel_from_xtversion() {
         let cursor = |name: &str| cursor_after_sixel(&[Capability::XtVersion(name.into())]);
-        assert_eq!(cursor("foot(1.28.0)"), CursorAfterSixel::LastBandRow);
+        assert_eq!(cursor("foot(1.28.0)"), CursorAfterSixel::LastRow);
         assert_eq!(cursor("XTerm(397)"), CursorAfterSixel::LastRow);
         for name in [
             "tmux 3.5a",

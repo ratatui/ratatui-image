@@ -40,8 +40,8 @@ impl Sixel {
     ///
     /// If the image is one column wide, the cursor is saved before it and restored after it, like
     /// [`CursorAfterSixel::Unknown`]. This never moves the cursor relative to where the image ends,
-    /// which the faster [`CursorAfterSixel::LastRow`] and [`CursorAfterSixel::LastBandRow`] do:
-    /// those need the terminal's font size, so use [`crate::picker::Picker::new_protocol`] for them.
+    /// which the faster [`CursorAfterSixel::LastRow`] does: that
+    /// needs the terminal's font size, so use [`crate::picker::Picker::new_protocol`] for it.
     /// If the image scrolls the screen, the cursor is put back in the wrong row.
     pub fn new(image: DynamicImage, size: Size, is_tmux: bool) -> Result<Self> {
         Self::with_options(
@@ -188,11 +188,8 @@ pub enum CursorAfterSixel {
     Unknown,
     /// In the last row of the image, which ends where the image does, in the column where it
     /// started: move up from there, relative to the cursor. This is also right if the image
-    /// scrolled the screen. Observed in xterm.
+    /// scrolled the screen. Observed in xterm and foot.
     LastRow,
-    /// Like [`CursorAfterSixel::LastRow`], but the image ends at the last pixel of its last band
-    /// of 6 pixels. Observed in foot.
-    LastBandRow,
 }
 
 /// How sixel images are encoded and rendered, which does not depend on the image.
@@ -230,9 +227,6 @@ impl SixelOptions {
         let rows_up = match self.cursor {
             CursorAfterSixel::Unknown => None,
             CursorAfterSixel::LastRow => Some(rows_of(pixel_height).saturating_sub(1)),
-            CursorAfterSixel::LastBandRow => {
-                Some(rows_of(pixel_height.div_ceil(6) * 6).saturating_sub(1))
-            }
         };
 
         let (start, escape, end) = tmux_start_escape_end(self.is_tmux);
@@ -296,6 +290,7 @@ impl StatefulProtocolTrait for StatefulSixel {
 
 #[cfg(test)]
 mod tests {
+
     use ratatui::layout::Size;
 
     use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, wrap};
@@ -320,43 +315,30 @@ mod tests {
         );
     }
 
-    /// Measured in foot (cells of 12x24 and 6x13 pixels) and xterm (10x19 and 6x13): the cursor
-    /// ends in the last row of the image. xterm goes by the height of the image, and foot by the
-    /// height rounded up to the 6 pixels of a band, which is only different if the cells are not
-    /// a multiple of 6 pixels high. `(font_height, image_height, xterm, foot)` are the rows that
-    /// the cursor moved down.
+    /// Measured in foot and xterm: the cursor ends in the last row of the image, which is as high
+    /// as its cells. `(font_height, image_height, rows)` are the rows that the cursor moved down.
     #[test]
     fn test_last_row_moves_up_to_the_first_row() {
         let up = |rows: u16| match rows {
             0 => "DATA\x1b[C".to_string(),
             rows => format!("DATA\x1b[{rows}A\x1b[C"),
         };
-        for (font_height, pixel_height, xterm, foot) in [
-            (24, 24, 0, 0),
-            (24, 48, 1, 1),
-            (24, 72, 2, 2),
-            (19, 19, 0, 1),
-            (19, 38, 1, 2),
-            (19, 57, 2, 3),
-            (13, 13, 0, 1),
-            (13, 26, 1, 2),
-            (13, 39, 2, 3),
-            (13, 52, 3, 4),
+        for (font_height, pixel_height, rows) in [
+            (24, 24, 0),
+            (24, 48, 1),
+            (24, 72, 2),
+            (19, 19, 0),
+            (19, 38, 1),
+            (19, 57, 2),
+            (13, 13, 0),
+            (13, 26, 1),
+            (13, 39, 2),
+            (13, 52, 3),
         ] {
             assert_eq!(
                 restored(CursorAfterSixel::LastRow, false, pixel_height, font_height),
-                up(xterm),
-                "xterm, font {font_height}, image {pixel_height}"
-            );
-            assert_eq!(
-                restored(
-                    CursorAfterSixel::LastBandRow,
-                    false,
-                    pixel_height,
-                    font_height
-                ),
-                up(foot),
-                "foot, font {font_height}, image {pixel_height}"
+                up(rows),
+                "font {font_height}, image {pixel_height}"
             );
         }
         assert_eq!(
