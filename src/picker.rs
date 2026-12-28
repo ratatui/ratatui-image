@@ -96,8 +96,8 @@ const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 /// them.
 ///
 /// Settings that work on any terminal are setters on the [Picker], and can be changed at any
-/// time: [Picker::set_background_color], [Picker::set_clear_area] and
-/// [Picker::set_kitty_alternate_ids]. The protocol is the one that was detected, and
+/// time: [Picker::set_background_color], [Picker::set_clear_area], [Picker::set_sixel_overshoot]
+/// and [Picker::set_kitty_alternate_ids]. The protocol is the one that was detected, and
 /// [Picker::to_halfblocks] makes a copy that uses halfblocks instead.
 ///
 /// # Transparency
@@ -130,6 +130,8 @@ pub struct Picker {
     clear_area: ClearArea,
     #[cfg_attr(feature = "serde", serde(default))]
     sixel_cursor: CursorAfterSixel,
+    #[cfg_attr(feature = "serde", serde(default))]
+    sixel_overshoot: bool,
 }
 
 /// Whether sixel and iTerm2 images erase the cells behind them first, see
@@ -287,6 +289,7 @@ impl Picker {
                     kitty_config,
                     clear_area: ClearArea::default(),
                     sixel_cursor: cursor_after_sixel(&caps),
+                    sixel_overshoot: false,
                 };
                 Ok((picker, caps))
             }
@@ -338,6 +341,7 @@ impl Picker {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_overshoot: false,
         }
     }
 
@@ -415,6 +419,67 @@ impl Picker {
     /// Only images created after this call are affected.
     pub fn set_clear_area(&mut self, clear_area: ClearArea) {
         self.clear_area = clear_area;
+    }
+
+    /// Sixel only: allow the last 6-pixel band to "overshoot" the cells it covers. Off by default.
+    ///
+    /// In no case will an image *visibly* render outside of the target [`ratatui::layout::Size`],
+    /// but with overshoot, the last band is allowed to extend into a row below the area in terms of
+    /// sixel data (but never actually rendering beyond the area).
+    ///
+    /// The behavior regarding cursor movement and clearing is not well defined, and terminals
+    /// implement this with great variation.
+    ///
+    /// The tradeoff is that sixel images get allocated up to 5 pixels **less** height than the
+    /// provided [`ratatui::layout::Size`]. With [`Resize::Fit`] the whole image is made smaller, and
+    /// with [`Resize::Crop`] and [`Resize::Scale`] up to 5 pixels at the bottom are cut off.
+    ///
+    /// If "overshoot" is explicitly set to true, then sixel images are guaranteed the same height
+    /// (and size, since [`Resize::Fit`]'s width is dependent on height) as the other protocols.
+    ///
+    /// Here is an example of a 20px tall source image, with a font height of 10px.
+    /// A sixel image can be either 3 bands / 18px to ensure that no pixel data "touches" anything
+    /// outside of 20px, or it can be 4 bands / 24px but with no data for the bottom 4 pixels of the
+    /// last band.
+    ///
+    /// ```text
+    ///  px  cells         default         overshoot=true
+    ///
+    ///   0  ┌──────────┐  ┌──────────────┐  ┌──────────────┐
+    ///   1  │  row 0   │  │    band 0    │  │    band 0    │
+    ///   2  │          │  │              │  │              │
+    ///   3  │          │  │              │  │              │
+    ///   4  │          │  │              │  │              │
+    ///   5  │          │  │              │  │              │
+    ///   6  │          │  ├──────────────┤  ├──────────────┤
+    ///   7  │          │  │    band 1    │  │    band 1    │
+    ///   8  │          │  │              │  │              │
+    ///   9  │          │  │              │  │              │
+    ///  10  ├──────────┤  │              │  │              │
+    ///  11  │  row 1   │  │              │  │              │
+    ///  12  │          │  ├──────────────┤  ├──────────────┤
+    ///  13  │          │  │    band 2    │  │    band 2    │
+    ///  14  │          │  │              │  │              │
+    ///  15  │          │  │              │  │              │
+    ///  16  │          │  │              │  │              │
+    ///  17  │          │  │              │  │              │
+    ///  18  │          │  └──────────────┘  ├──────────────┤
+    ///  19  │          │                    │    band 3    │
+    ///  20  └──────────┘                    │░░░░░░░░░░░░░░│
+    ///  21                                  │░░ no data ░░░│
+    ///  22                                  │░░░░░░░░░░░░░░│
+    ///  23                                  │░░░░░░░░░░░░░░│
+    ///  24                                  └──────────────┘
+    /// ```
+    ///
+    /// Only images created after this call are affected.
+    pub fn set_sixel_overshoot(&mut self, overshoot: bool) {
+        self.sixel_overshoot = overshoot;
+    }
+
+    /// Whether sixel images can be drawn below their cells, see [`Picker::set_sixel_overshoot`].
+    pub fn sixel_overshoot(&self) -> bool {
+        self.sixel_overshoot
     }
 
     /// Kitty only: transmit a replacement image under a different ID than the displayed one.
@@ -503,9 +568,25 @@ impl Picker {
     ) -> (DynamicImage, Size) {
         let desired =
             Resize::round_pixel_size_to_cells(image.width(), image.height(), self.font_size);
-        match resize.needs_resize(&image, Some(desired), self.font_size, None, size, false) {
+        // A sixel image is drawn in whole bands of 6 pixels, which must stay in its cells.
+        let whole_bands = self.protocol_type == ProtocolType::Sixel && !self.sixel_overshoot;
+        match resize.needs_resize(
+            &image,
+            Some(desired),
+            self.font_size,
+            None,
+            size,
+            false,
+            whole_bands,
+        ) {
             Some(area) => {
-                let image = resize.resize(&image, self.font_size, area, self.background_color);
+                let image = resize.resize_bands(
+                    &image,
+                    self.font_size,
+                    area,
+                    self.background_color,
+                    whole_bands,
+                );
                 (image, area)
             }
             None => (image, desired),
@@ -526,6 +607,7 @@ impl Picker {
             is_tmux: self.is_tmux,
             clear_area: self.clear_area,
             cursor: self.sixel_cursor,
+            overshoot: self.sixel_overshoot,
         }
     }
 
@@ -566,6 +648,7 @@ static DEFAULT_PICKER: Picker = Picker {
     },
     clear_area: ClearArea::Alpha,
     sixel_cursor: CursorAfterSixel::Unknown,
+    sixel_overshoot: false,
 };
 
 /// tmux only forwards the escape sequences wrapped by `\x1bPtmux;` if this option is on.
@@ -1252,7 +1335,8 @@ mod tests {
         );
     }
 
-    /// The data of a new sixel or iTerm2 image that fits exactly into 2x2 cells.
+    /// The data of a new sixel or iTerm2 image that fits exactly into 2x2 cells, of 8x18 pixels
+    /// like those of a sixel, which are made of bands of 6 pixels.
     fn encoded(
         protocol_type: ProtocolType,
         background: Option<(u8, u8, u8)>,
@@ -1260,13 +1344,14 @@ mod tests {
         image: DynamicImage,
     ) -> String {
         let mut picker = Picker {
-            font_size: FontSize::new(8, 16),
+            font_size: FontSize::new(8, 18),
             protocol_type,
             background_color: None,
             is_tmux: false,
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_overshoot: false,
         };
         picker.set_background_color(background);
         picker.set_clear_area(clear_area);
@@ -1287,15 +1372,54 @@ mod tests {
         data[..image].contains('X')
     }
 
+    /// The dimensions that the image has after resizing in a size of 10x10 cells of 10x10 pixels,
+    /// for each protocol.
+    ///
+    /// Sixel images are drawn in whole bands of 6 pixels, so they can not be higher than 96 pixels
+    /// here: Fit makes the whole image smaller, and Crop and Scale cut off the bottom, to be the
+    /// same as Crop for all the protocols. The other protocols use all of the 100 pixels.
+    #[test]
+    fn test_resized_dimensions_of_a_100x100_image_in_10x10_cells_of_10x10_pixels() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let size = Size::new(10, 10);
+        for (protocol_type, fit, crop, scale) in [
+            (ProtocolType::Sixel, (96, 96), (100, 96), (100, 96)),
+            (ProtocolType::Iterm2, (100, 100), (100, 100), (100, 100)),
+            (ProtocolType::Kitty, (100, 100), (100, 100), (100, 100)),
+            (ProtocolType::Halfblocks, (100, 100), (100, 100), (100, 100)),
+        ] {
+            let mut picker = Picker::halfblocks();
+            picker.font_size = FontSize::new(10, 10);
+            picker.protocol_type = protocol_type;
+            for (resize, expected) in [
+                (Resize::Fit(None), fit),
+                (Resize::Crop(None), crop),
+                (Resize::Scale(None), scale),
+            ] {
+                let (resized, area) = picker.resize_to_area(image.clone(), size, resize.clone());
+                assert_eq!(
+                    (resized.width(), resized.height()),
+                    expected,
+                    "{protocol_type:?} {resize:?}"
+                );
+                assert_eq!(area, size, "{protocol_type:?} {resize:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_clear_only_if_transparent() {
         let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             16,
-            32,
+            36,
             image::Rgba([255, 0, 0, 0]),
         ));
         let opaque =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 36, image::Rgb([0, 255, 0])));
         for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
             let data = encoded(
                 protocol_type,
@@ -1346,11 +1470,11 @@ mod tests {
     fn test_clear_area_modes() {
         let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             16,
-            32,
+            36,
             image::Rgba([255, 0, 0, 0]),
         ));
         let opaque =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 36, image::Rgb([0, 255, 0])));
         for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
             for (mode, image, background, clears) in [
                 (ClearArea::Always, &opaque, None, true),
@@ -1445,6 +1569,7 @@ mod tests {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_overshoot: false,
         };
         picker.set_background_color(Some((1, 2, 3)));
 
@@ -1529,6 +1654,98 @@ mod tests {
         assert_eq!(loaded.sixel_cursor, CursorAfterSixel::Unknown);
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn test_serde_picker_keeps_sixel_overshoot() {
+        let mut picker = Picker::halfblocks();
+        assert!(!picker.sixel_overshoot());
+        picker.set_sixel_overshoot(true);
+        let json = serde_json::to_value(&picker).unwrap();
+        assert_eq!(json["sixel_overshoot"], true);
+        let loaded: Picker = serde_json::from_value(json.clone()).unwrap();
+        assert!(loaded.sixel_overshoot());
+
+        // A picker serialized before the field existed.
+        let mut json = json;
+        json.as_object_mut().unwrap().remove("sixel_overshoot");
+        let loaded: Picker = serde_json::from_value(json).unwrap();
+        assert!(!loaded.sixel_overshoot());
+    }
+
+    /// With overshoot, sixel images are as big as for the other protocols, in every mode.
+    #[test]
+    fn test_sixel_overshoot_gives_the_size_of_the_other_protocols() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 10);
+        picker.protocol_type = ProtocolType::Sixel;
+        picker.set_sixel_overshoot(true);
+        for resize in [Resize::Fit(None), Resize::Crop(None), Resize::Scale(None)] {
+            let (resized, area) =
+                picker.resize_to_area(image.clone(), Size::new(10, 10), resize.clone());
+            assert_eq!(
+                (resized.width(), resized.height()),
+                (100, 100),
+                "{resize:?}"
+            );
+            assert_eq!(area, Size::new(10, 10), "{resize:?}");
+        }
+    }
+
+    /// The area that a stateful image takes also depends on overshoot: a tall image is narrower if
+    /// it must keep its whole bands in its cells.
+    #[test]
+    fn test_sixel_overshoot_changes_the_area_of_a_stateful_protocol() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(102, 200));
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 10);
+        picker.protocol_type = ProtocolType::Sixel;
+        let size_of = |picker: &Picker| {
+            picker
+                .new_resize_protocol(image.clone())
+                .size_for(Resize::Fit(None), Size::new(10, 10))
+        };
+        assert_eq!(size_of(&picker), Size::new(5, 10));
+        picker.set_sixel_overshoot(true);
+        assert_eq!(size_of(&picker), Size::new(6, 10));
+    }
+
+    #[test]
+    fn test_new_protocol_fits_sixel_bands_in_its_cells() {
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 28);
+        picker.protocol_type = ProtocolType::Sixel;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(100, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(10, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert_eq!(sixel.size, Size::new(10, 16));
+        assert!(sixel.data.contains("\"1;1;99;444"), "{}", &sixel.data[..40]);
+    }
+
+    #[test]
+    fn test_cursor_goes_up_the_rows_of_a_fitted_sixel_image() {
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 28);
+        picker.protocol_type = ProtocolType::Sixel;
+        picker.sixel_cursor = CursorAfterSixel::LastRow;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(10, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(1, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert!(sixel.data.ends_with("\x1b[15A\x1b[C"));
+    }
+
     #[test]
     fn test_cursor_after_sixel_from_xtversion() {
         let cursor = |name: &str| cursor_after_sixel(&[Capability::XtVersion(name.into())]);
@@ -1558,6 +1775,7 @@ mod tests {
             kitty_config: KittyConfig::default(),
             clear_area: ClearArea::default(),
             sixel_cursor: CursorAfterSixel::default(),
+            sixel_overshoot: false,
         };
         assert!(picker.tmux_detected());
 

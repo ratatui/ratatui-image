@@ -157,7 +157,15 @@ impl StatefulProtocol {
 
     // Calculate the area that this image will ultimately render to, inside the given area.
     pub fn size_for(&self, resize: Resize, size: Size) -> Size {
-        resize.size_for(&self.source.image, self.font_size, size)
+        resize.size_for_bands(&self.source.image, self.font_size, size, self.whole_bands())
+    }
+
+    /// Sixel images are drawn in whole bands of 6 pixels, which must stay in their cells.
+    fn whole_bands(&self) -> bool {
+        match &self.protocol_type {
+            StatefulProtocolType::Sixel(sixel) => sixel.whole_bands(),
+            _ => false,
+        }
     }
 
     pub fn protocol_type(&self) -> &StatefulProtocolType {
@@ -189,11 +197,12 @@ impl ResizeEncodeRender for StatefulProtocol {
             return;
         }
 
-        let img = resize.resize(
+        let img = resize.resize_bands(
             &self.source.image,
             self.font_size,
             size,
             self.background_color(),
+            self.whole_bands(),
         );
 
         // TODO: save err in struct
@@ -221,6 +230,7 @@ impl ResizeEncodeRender for StatefulProtocol {
             Some(self.last_encoding_area()),
             size,
             self.source.hash != self.hash,
+            self.whole_bands(),
         )
     }
 }
