@@ -200,6 +200,15 @@ let
     setup = "echo 'set -g allow-passthrough on' > /home/test/.tmux.conf" + (if args ? setup then " && ${args.setup}" else "");
   });
 
+  # Zellij, with the fix for sixel images that are not a whole number of bands high: it makes the
+  # image as high as its raster attributes say, not as high as its whole bands, which moved its
+  # cursor a row too far and scrolled its screen.
+  zellij = pkgs.zellij.override {
+    zellij-unwrapped = pkgs.zellij-unwrapped.overrideAttrs (old: {
+      patches = (old.patches or [ ]) ++ [ ./patches/zellij-sixel-declared-height.patch ];
+    });
+  };
+
   # The same, with zellij. The program runs in a borderless command pane of a layout without bars.
   zellijRun = pkgs.writeShellScript "zellij-run" ''
     ${pkgs.ncurses}/bin/infocmp "$TERM" >/dev/null 2>&1 || export TERM=xterm-256color
@@ -211,7 +220,7 @@ let
         }
     }
     EOF
-    exec ${pkgs.zellij}/bin/zellij --layout "$layout"
+    exec ${zellij}/bin/zellij --layout "$layout"
   '';
 
   # Without this, zellij starts with a welcome card for its desktop integration.
@@ -229,7 +238,7 @@ let
     terminal = "${args.terminal}-zellij";
     runProbe = false; # the probe hangs waiting for the cursor position after a sixel in zellij
     runIn = program: args.runIn "${zellijRun} ${program}";
-    terminalPackages = args.terminalPackages ++ [ pkgs.zellij ];
+    terminalPackages = args.terminalPackages ++ [ zellij ];
     setup = "mkdir -p /home/test/.config/zellij && (echo 'show_startup_tips false'; echo 'show_release_notes false'; echo 'pane_frames false') > /home/test/.config/zellij/config.kdl && mkdir -p /home/test/.local/share/zellij && cp ${zellijState} /home/test/.local/share/zellij/desktop_integration.json && chown -R test /home/test/.config /home/test/.local" + (if args ? setup then " && ${args.setup}" else "");
   });
 
