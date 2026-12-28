@@ -721,13 +721,13 @@ mod sixel_slice {
         fn test_one_column_sixel_is_sliced_without_its_cursor_sequences() {
             // Whether the erase sequences are there depends on the image having an alpha channel.
             let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-                8,
-                32,
+                10,
+                36,
                 image::Rgba([255, 0, 0, 0]),
             ));
             let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-                8,
-                32,
+                10,
+                36,
                 image::Rgb([255, 0, 0]),
             ));
             for is_tmux in [false, true] {
@@ -845,7 +845,9 @@ mod sixel_slice {
         fn test_partial_last_band_is_kept() {
             let mut picker = Picker::halfblocks();
             picker.set_protocol_type(ProtocolType::Sixel);
-            let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 40));
+            // 3 rows of 20px, of which the image fills 50. Its last band, drawn up to 54px, is
+            // partly filled, and is still in the cells.
+            let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 50));
 
             let SlicedProtocol::Sixel(proto) = SlicedProtocol::new(&picker, image, None).unwrap()
             else {
@@ -853,12 +855,12 @@ mod sixel_slice {
             };
             let sliced = proto.borrow_dependent();
 
-            // 2 rows of 20px: ceil(40 / 6) = 7 bands.
-            assert_eq!(7, sliced.bands(0, 0).len());
+            // ceil(50 / 6) = 9 bands.
+            assert_eq!(9, sliced.bands(0, 0).len());
             // Skipping the first row still ends at the last band.
             assert_eq!(sliced.bands(0, 0)[4..], sliced.bands(1, 0)[..]);
-            // A dropped row still rounds down to whole bands above it.
-            assert_eq!(3, sliced.bands(0, 1).len());
+            // A dropped row still rounds down to whole bands above it: 2 rows of 20px are 6 bands.
+            assert_eq!(6, sliced.bands(0, 1).len());
         }
     }
 }

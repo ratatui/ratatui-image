@@ -55,8 +55,8 @@ impl Sixel {
     }
 
     /// The image must be as big as its `size` in cells at the terminal's font size, as
-    /// [`crate::picker::Picker::new_protocol`] makes it. That is how big a cell is, which is
-    /// needed for [`SixelOptions::cursor`].
+    /// [`crate::picker::Picker::new_protocol`] makes it, which is up to 5 pixels less high than its
+    /// cells for sixel. That is how big a cell is, which is needed for [`SixelOptions::cursor`].
     pub(crate) fn with_options(
         image: DynamicImage,
         size: Size,
@@ -66,11 +66,8 @@ impl Sixel {
         let mut data = encode(&image, size, options.is_tmux, clears_area)?;
         if size.width == 1 {
             let rows = u32::from(size.height.max(1));
-            debug_assert!(
-                options.cursor == CursorAfterSixel::Unknown || image.height() % rows == 0,
-                "the image is not as high as its cells"
-            );
-            let font_height = image.height() / rows;
+            // Rounded up, because the image may be up to 5 pixels less high than its cells.
+            let font_height = image.height().div_ceil(rows);
             data = options.restore_cursor(
                 &data,
                 image.height(),
