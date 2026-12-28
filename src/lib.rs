@@ -434,6 +434,45 @@ where
 /// Resize accounting for terminal [`FontSize`].
 ///
 /// Resizes images with [`FontSize`] grid boundaries.
+///
+/// # Sixel
+///
+/// A sixel image is drawn in bands of 6 pixels, and a terminal draws a whole last band, even if
+/// the image has no data in it. If that band reached below the cells of the image, it could scroll
+/// the screen or leave holes, depending on the terminal and on what is between it and the program,
+/// like a terminal multiplexer. So for sixel, an image is never higher than the whole bands that
+/// fit in its cells, which is up to 5 pixels less than the cells.
+///
+/// With [`Resize::Fit`] the whole image is made smaller, and with it narrower to keep its
+/// proportions. With [`Resize::Crop`] and [`Resize::Scale`] the bottom of the image is cut off.
+/// An image that does not reach the bottom of its cells is not changed. The other protocols are
+/// not affected.
+///
+/// ```text
+///  px  cells         sixel in 20px of cells
+///
+///   0  ┌──────────┐  ┌──────────────┐
+///   1  │  row 0   │  │    band 0    │
+///   2  │          │  │              │
+///   3  │          │  │              │
+///   4  │          │  │              │
+///   5  │          │  │              │
+///   6  │          │  ├──────────────┤
+///   7  │          │  │    band 1    │
+///   8  │          │  │              │
+///   9  │          │  │              │
+///  10  ├──────────┤  │              │
+///  11  │  row 1   │  │              │
+///  12  │          │  ├──────────────┤
+///  13  │          │  │    band 2    │
+///  14  │          │  │              │
+///  15  │          │  │              │
+///  16  │          │  │              │
+///  17  │          │  │              │
+///  18  │          │  └──────────────┘
+///  19  │          │
+///  20  └──────────┘
+/// ```
 pub enum Resize {
     /// Fit to a [`Size`].
     ///
@@ -487,17 +526,46 @@ impl Resize {
         size: Size,
         background_color: Option<Rgba<u8>>,
     ) -> DynamicImage {
+        self.resize_bands(image, font_size, size, background_color, false)
+    }
+
+    /// Like [`Resize::resize`], but with `whole_bands` for a sixel image: it is not higher than
+    /// the whole bands of 6 pixels that fit in `size`, see [`Resize::needs_resize`].
+    pub(crate) fn resize_bands(
+        &self,
+        image: &DynamicImage,
+        font_size: FontSize,
+        size: Size,
+        background_color: Option<Rgba<u8>>,
+        whole_bands: bool,
+    ) -> DynamicImage {
         let width = u32::from(size.width) * u32::from(font_size.width);
-        let height = u32::from(size.height) * u32::from(font_size.height);
+        let full_height = u32::from(size.height) * u32::from(font_size.height);
+
+        if whole_bands {
+            // The image is not padded to its cells, which would not be drawn anyway, and is not
+            // higher than the whole bands that fit in them.
+            let limit = fit_bands(full_height, true);
+            let image = match self {
+                // Scaled as for any other protocol, with the bottom cut off like Crop.
+                Self::Scale(_) => {
+                    let scaled = self.resize_pixels(image, width, full_height);
+                    let height = scaled.height().min(limit);
+                    scaled.crop_imm(0, 0, scaled.width(), height)
+                }
+                _ => self.resize_pixels(image, width, limit),
+            };
+            return protocol::composite_background(image, background_color);
+        }
 
         // Resize/Crop/etc., fitting a multiple of font-size, but not necessarily the `size`.
-        let mut image = self.resize_pixels(image, width, height);
+        let mut image = self.resize_pixels(image, width, full_height);
 
-        if image.width() != width || image.height() != height {
+        if image.width() != width || image.height() != full_height {
             image = protocol::overlay_on_color(
                 &image,
                 width,
-                height,
+                full_height,
                 background_color.unwrap_or(DEFAULT_BACKGROUND),
             );
         } else {
@@ -509,10 +577,27 @@ impl Resize {
 
     /// Calculate the [`Size`] for the [`DynamicImage`] for `available` size after resizing.
     pub fn size_for(&self, image: &DynamicImage, font_size: FontSize, available: Size) -> Size {
+        self.size_for_bands(image, font_size, available, false)
+    }
+
+    /// Like [`Resize::size_for`], with `whole_bands` as in [`Resize::needs_resize`].
+    pub(crate) fn size_for_bands(
+        &self,
+        image: &DynamicImage,
+        font_size: FontSize,
+        available: Size,
+        whole_bands: bool,
+    ) -> Size {
+        let available_height = (available.height as u32) * (font_size.height as u32);
+        // Scale is scaled as it would be without bands, and cut off after that.
+        let height = match self {
+            Self::Scale(_) => available_height,
+            _ => fit_bands(available_height, whole_bands),
+        };
         let (width, height) = self.needs_resize_pixels(
             image,
             (available.width as u32) * (font_size.width as u32),
-            (available.height as u32) * (font_size.height as u32),
+            height,
         );
         Self::round_pixel_size_to_cells(width, height, font_size)
     }
@@ -527,6 +612,13 @@ impl Resize {
     ///
     /// The returned `Size` is the area the image needs to be resized to, depending on the resize
     /// type, or `None` if the image matches `target` perfectly at the [`FontSize`].
+    ///
+    /// With `whole_bands`, for a sixel image, the image must also not be higher than the whole
+    /// bands of 6 pixels that fit in the area, because the terminal draws a whole last band, even
+    /// if the image ends in the middle of it: that would draw below the cells of the image. An image
+    /// that is too high is made to fit with the same [`Resize`] as always, so it is made smaller,
+    /// not cut off. The area can then be narrower than without it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn needs_resize(
         &self,
         image: &DynamicImage,
@@ -535,14 +627,23 @@ impl Resize {
         current: Option<Size>,
         target: Size,
         force: bool,
+        whole_bands: bool,
     ) -> Option<Size> {
         let desired = desired.unwrap_or_else(|| Self::natural_size(image, font_size));
+
+        // A sixel image is drawn in whole bands, which must stay in the cells.
+        let drawn_height = if whole_bands {
+            image.height().div_ceil(6) * 6
+        } else {
+            image.height()
+        };
 
         // Check if resize is needed at all.
         if !force
             && !matches!(self, &Resize::Scale(_))
             && desired.width <= target.width
             && desired.height <= target.height
+            && drawn_height <= u32::from(desired.height) * u32::from(font_size.height)
             && (current.is_none() || current == Some(desired))
         {
             let width = u32::from(desired.width) * u32::from(font_size.width);
@@ -552,7 +653,7 @@ impl Resize {
             }
         }
 
-        let rect = self.size_for(image, font_size, target);
+        let rect = self.size_for_bands(image, font_size, target, whole_bands);
         debug_assert!(
             rect.width <= target.width,
             "needs_resize exceeds area width"
@@ -616,6 +717,15 @@ impl Resize {
     }
 }
 
+/// The height in pixels of the whole bands of 6 pixels that fit in `height`, if `whole_bands`.
+fn fit_bands(height: u32, whole_bands: bool) -> u32 {
+    if whole_bands && height > 6 {
+        height / 6 * 6
+    } else {
+        height
+    }
+}
+
 /// Ripped from https://github.com/image-rs/image/blob/master/src/math/utils.rs#L12
 /// Calculates the width and height an image should be resized to.
 /// This preserves aspect ratio, and based on the `fill` parameter
@@ -673,6 +783,7 @@ mod tests {
             Some(r(10, 10)),
             r(10, 10),
             false,
+            false,
         );
         assert_eq!(None, to);
 
@@ -682,6 +793,7 @@ mod tests {
             FONT_SIZE,
             Some(r(10, 10)),
             r(10, 10),
+            false,
             false,
         );
         assert_eq!(None, to);
@@ -693,6 +805,7 @@ mod tests {
             Some(r(8, 10)),
             r(10, 10),
             false,
+            false,
         );
         assert_eq!(None, to);
 
@@ -702,6 +815,7 @@ mod tests {
             FONT_SIZE,
             Some(r(99, 99)),
             r(8, 10),
+            false,
             false,
         );
         assert_eq!(Some(r(8, 8)), to);
@@ -713,6 +827,7 @@ mod tests {
             Some(r(99, 99)),
             r(10, 8),
             false,
+            false,
         );
         assert_eq!(Some(r(8, 8)), to);
 
@@ -722,6 +837,7 @@ mod tests {
             FONT_SIZE,
             Some(r(99, 99)),
             r(4, 4),
+            false,
             false,
         );
         assert_eq!(Some(r(4, 2)), to);
@@ -733,6 +849,7 @@ mod tests {
             Some(r(99, 99)),
             r(4, 4),
             false,
+            false,
         );
         assert_eq!(Some(r(2, 4)), to);
 
@@ -742,6 +859,7 @@ mod tests {
             FONT_SIZE,
             Some(r(8, 8)),
             r(11, 11),
+            false,
             false,
         );
         assert_eq!(Some(r(10, 10)), to);
@@ -753,8 +871,50 @@ mod tests {
             Some(r(10, 10)),
             r(11, 11),
             false,
+            false,
         );
         assert_eq!(None, to);
+    }
+
+    #[test]
+    fn needs_resize_whole_bands() {
+        let resize = Resize::Fit(None);
+        // A sixel image is drawn in whole bands of 6 pixels: 100 pixels are 102, which is
+        // outside of the 10 cells of 10 pixels.
+        let to = resize.needs_resize(&s(100, 100), None, FONT_SIZE, None, r(10, 10), false, false);
+        assert_eq!(None, to);
+        let to = resize.needs_resize(&s(100, 100), None, FONT_SIZE, None, r(10, 10), false, true);
+        assert_eq!(Some(r(10, 10)), to);
+        // 96 pixels are drawn as they are, 100 pixels are no more than the cells.
+        let to = resize.needs_resize(&s(100, 96), None, FONT_SIZE, None, r(10, 10), false, true);
+        assert_eq!(None, to);
+        // The image does not reach the bottom of its cells, so it is not touched.
+        let to = resize.needs_resize(&s(100, 51), None, FONT_SIZE, None, r(10, 10), false, true);
+        assert_eq!(None, to);
+        // A taller image is made smaller with the proportions it has, so it can be narrower.
+        let to = resize.needs_resize(&s(102, 200), None, FONT_SIZE, None, r(10, 10), false, false);
+        assert_eq!(Some(r(6, 10)), to);
+        let to = resize.needs_resize(&s(102, 200), None, FONT_SIZE, None, r(10, 10), false, true);
+        assert_eq!(Some(r(5, 10)), to);
+    }
+
+    #[test]
+    fn resize_whole_bands_makes_the_image_smaller_and_does_not_cut_it() {
+        let resize = Resize::Fit(None);
+        let area = r(10, 10);
+        let image = s(100, 100);
+
+        let drawn = resize.resize_bands(&image, FONT_SIZE, area, None, true);
+        // 100 pixels have 16 whole bands of 6, which are 96 pixels. The image is scaled to
+        // 96x96, not cut off and not padded.
+        assert_eq!((drawn.width(), drawn.height()), (96, 96));
+        let drawn = drawn.to_rgba8();
+        assert_eq!(drawn.get_pixel(0, 0)[3], 255);
+        assert_eq!(drawn.get_pixel(95, 95)[3], 255);
+
+        // Not a sixel: the image is as high as its cells.
+        let drawn = resize.resize_bands(&image, FONT_SIZE, area, None, false);
+        assert_eq!((drawn.width(), drawn.height()), (100, 100));
     }
 
     #[test]
@@ -768,6 +928,7 @@ mod tests {
             Some(r(10, 10)),
             r(10, 10),
             false,
+            false,
         );
         assert_eq!(None, to);
 
@@ -777,6 +938,7 @@ mod tests {
             FONT_SIZE,
             Some(r(8, 10)),
             r(10, 10),
+            false,
             false,
         );
         assert_eq!(None, to);
@@ -788,6 +950,7 @@ mod tests {
             Some(r(10, 10)),
             r(8, 10),
             false,
+            false,
         );
         assert_eq!(Some(r(8, 10)), to);
 
@@ -797,6 +960,7 @@ mod tests {
             FONT_SIZE,
             Some(r(10, 10)),
             r(10, 8),
+            false,
             false,
         );
         assert_eq!(Some(r(10, 8)), to);

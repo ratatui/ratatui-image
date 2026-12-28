@@ -96,8 +96,8 @@ const STDIN_READ_TIMEOUT_MILLIS: i32 = 2000;
 /// them.
 ///
 /// Settings that work on any terminal are setters on the [Picker], and can be changed at any
-/// time: [Picker::set_background_color], [Picker::set_clear_area] and
-/// [Picker::set_kitty_alternate_ids]. The protocol is the one that was detected, and
+/// time: [Picker::set_background_color], [Picker::set_clear_area]
+/// and [Picker::set_kitty_alternate_ids]. The protocol is the one that was detected, and
 /// [Picker::to_halfblocks] makes a copy that uses halfblocks instead.
 ///
 /// # Transparency
@@ -503,9 +503,25 @@ impl Picker {
     ) -> (DynamicImage, Size) {
         let desired =
             Resize::round_pixel_size_to_cells(image.width(), image.height(), self.font_size);
-        match resize.needs_resize(&image, Some(desired), self.font_size, None, size, false) {
+        // A sixel image is drawn in whole bands of 6 pixels, which must stay in its cells.
+        let whole_bands = self.protocol_type == ProtocolType::Sixel;
+        match resize.needs_resize(
+            &image,
+            Some(desired),
+            self.font_size,
+            None,
+            size,
+            false,
+            whole_bands,
+        ) {
             Some(area) => {
-                let image = resize.resize(&image, self.font_size, area, self.background_color);
+                let image = resize.resize_bands(
+                    &image,
+                    self.font_size,
+                    area,
+                    self.background_color,
+                    whole_bands,
+                );
                 (image, area)
             }
             None => (image, desired),
@@ -1252,7 +1268,8 @@ mod tests {
         );
     }
 
-    /// The data of a new sixel or iTerm2 image that fits exactly into 2x2 cells.
+    /// The data of a new sixel or iTerm2 image that fits exactly into 2x2 cells, of 8x18 pixels
+    /// like those of a sixel, which are made of bands of 6 pixels.
     fn encoded(
         protocol_type: ProtocolType,
         background: Option<(u8, u8, u8)>,
@@ -1260,7 +1277,7 @@ mod tests {
         image: DynamicImage,
     ) -> String {
         let mut picker = Picker {
-            font_size: FontSize::new(8, 16),
+            font_size: FontSize::new(8, 18),
             protocol_type,
             background_color: None,
             is_tmux: false,
@@ -1287,15 +1304,54 @@ mod tests {
         data[..image].contains('X')
     }
 
+    /// The dimensions that the image has after resizing in a size of 10x10 cells of 10x10 pixels,
+    /// for each protocol.
+    ///
+    /// Sixel images are drawn in whole bands of 6 pixels, so they can not be higher than 96 pixels
+    /// here: Fit makes the whole image smaller, and Crop and Scale cut off the bottom, to be the
+    /// same as Crop for all the protocols. The other protocols use all of the 100 pixels.
+    #[test]
+    fn test_resized_dimensions_of_a_100x100_image_in_10x10_cells_of_10x10_pixels() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let size = Size::new(10, 10);
+        for (protocol_type, fit, crop, scale) in [
+            (ProtocolType::Sixel, (96, 96), (100, 96), (100, 96)),
+            (ProtocolType::Iterm2, (100, 100), (100, 100), (100, 100)),
+            (ProtocolType::Kitty, (100, 100), (100, 100), (100, 100)),
+            (ProtocolType::Halfblocks, (100, 100), (100, 100), (100, 100)),
+        ] {
+            let mut picker = Picker::halfblocks();
+            picker.font_size = FontSize::new(10, 10);
+            picker.protocol_type = protocol_type;
+            for (resize, expected) in [
+                (Resize::Fit(None), fit),
+                (Resize::Crop(None), crop),
+                (Resize::Scale(None), scale),
+            ] {
+                let (resized, area) = picker.resize_to_area(image.clone(), size, resize.clone());
+                assert_eq!(
+                    (resized.width(), resized.height()),
+                    expected,
+                    "{protocol_type:?} {resize:?}"
+                );
+                assert_eq!(area, size, "{protocol_type:?} {resize:?}");
+            }
+        }
+    }
+
     #[test]
     fn test_clear_only_if_transparent() {
         let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             16,
-            32,
+            36,
             image::Rgba([255, 0, 0, 0]),
         ));
         let opaque =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 36, image::Rgb([0, 255, 0])));
         for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
             let data = encoded(
                 protocol_type,
@@ -1346,11 +1402,11 @@ mod tests {
     fn test_clear_area_modes() {
         let transparent = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
             16,
-            32,
+            36,
             image::Rgba([255, 0, 0, 0]),
         ));
         let opaque =
-            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 32, image::Rgb([0, 255, 0])));
+            DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 36, image::Rgb([0, 255, 0])));
         for protocol_type in [ProtocolType::Sixel, ProtocolType::Iterm2] {
             for (mode, image, background, clears) in [
                 (ClearArea::Always, &opaque, None, true),
@@ -1527,6 +1583,38 @@ mod tests {
         json.as_object_mut().unwrap().remove("sixel_cursor");
         let loaded: Picker = serde_json::from_value(json).unwrap();
         assert_eq!(loaded.sixel_cursor, CursorAfterSixel::Unknown);
+    }
+
+    #[test]
+    fn test_new_protocol_fits_sixel_bands_in_its_cells() {
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 28);
+        picker.protocol_type = ProtocolType::Sixel;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(100, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(10, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert_eq!(sixel.size, Size::new(10, 16));
+        assert!(sixel.data.contains("\"1;1;99;444"), "{}", &sixel.data[..40]);
+    }
+
+    #[test]
+    fn test_cursor_goes_up_the_rows_of_a_fitted_sixel_image() {
+        let mut picker = Picker::halfblocks();
+        picker.font_size = FontSize::new(10, 28);
+        picker.protocol_type = ProtocolType::Sixel;
+        picker.sixel_cursor = CursorAfterSixel::LastRow;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(10, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(1, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert!(sixel.data.ends_with("\x1b[15A\x1b[C"));
     }
 
     #[test]

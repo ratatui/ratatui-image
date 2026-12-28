@@ -547,6 +547,9 @@ mod sixel_grid {
         sliced::SlicedProtocol,
     };
 
+    /// The height of a sixel band, in pixels.
+    const SIXEL_BAND: usize = 6;
+
     /// How many cells are cut off each side of the image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Crop {
@@ -618,14 +621,9 @@ mod sixel_grid {
                 if area.width == 1 {
                     // What was cut off is a whole number of cells, so the height that is drawn is
                     // the one of the rows that are left.
-                    let pixel_height = Self::range(
-                        crop.skip_rows,
-                        crop.drop_rows,
-                        self.size.height,
-                        self.font_size.height,
-                        self.image.height(),
-                    )
-                    .map_or(0, |(_, height)| height as u32);
+                    let pixel_height = self
+                        .vertical_range(crop)
+                        .map_or(0, |(_, height)| height as u32);
                     let symbol =
                         self.options
                             .restore_cursor(data, pixel_height, self.font_size.height);
@@ -646,13 +644,7 @@ mod sixel_grid {
                 self.font_size.width,
                 self.image.width(),
             )?;
-            let (y, height) = Self::range(
-                crop.skip_rows,
-                crop.drop_rows,
-                self.size.height,
-                self.font_size.height,
-                self.image.height(),
-            )?;
+            let (y, height) = self.vertical_range(crop)?;
             let sixel = self
                 .image
                 .encode_region(
@@ -670,6 +662,27 @@ mod sixel_grid {
                 self.options.is_tmux,
                 self.clears_area,
             ))
+        }
+
+        /// Pixel start and height of the part of the image that is left after cutting `crop`.
+        ///
+        /// A terminal draws a whole last band of 6 pixels, so the height is cut down to whole bands,
+        /// like the images that are not in a grid: the last band would be drawn into the row below
+        /// the cells otherwise.
+        fn vertical_range(&self, crop: Crop) -> Option<(usize, usize)> {
+            let (y, height) = Self::range(
+                crop.skip_rows,
+                crop.drop_rows,
+                self.size.height,
+                self.font_size.height,
+                self.image.height(),
+            )?;
+            let height = if height < SIXEL_BAND {
+                height
+            } else {
+                height - height % SIXEL_BAND
+            };
+            Some((y, height))
         }
 
         /// Pixel start and length of the part of one axis that is left, which can be shorter than
@@ -747,19 +760,20 @@ mod sixel_grid {
                 (width, height)
             };
 
-            // Ada.png is 225 pixels tall, so the last row is only 5 pixels.
+            // Ada.png is 225 pixels tall, so the last row is only 5 pixels. The heights are cut
+            // down to whole bands of 6 pixels.
             let full = sliced.to_sequence(crop(0, 0, 0, 0), area).unwrap();
             let (width, height) = header(&full);
-            assert_eq!(height, 225);
+            assert_eq!(height, 222);
 
             let (w, h) = header(&sliced.to_sequence(crop(1, 1, 0, 0), area).unwrap());
-            assert_eq!((w, h), (width, 225 - 20 - 5));
+            assert_eq!((w, h), (width, 198));
 
             let (w, h) = header(&sliced.to_sequence(crop(0, 0, 2, 3), area).unwrap());
-            assert_eq!((w, h), (width - 50, 225));
+            assert_eq!((w, h), (width - 50, 222));
 
             let (w, h) = header(&sliced.to_sequence(crop(2, 0, 1, 1), area).unwrap());
-            assert_eq!((w, h), (width - 20, 225 - 40));
+            assert_eq!((w, h), (width - 20, 180));
 
             assert!(
                 sliced
@@ -771,6 +785,29 @@ mod sixel_grid {
                     .to_sequence(crop(0, usize::from(size.height), 0, 0), area)
                     .is_none()
             );
+        }
+
+        /// A terminal draws a whole last band, which would reach into the row below the cells.
+        #[test]
+        fn test_height_is_cut_to_whole_bands() {
+            let height = |sequence: &str| -> usize {
+                let raster = sequence.split('"').nth(1).unwrap();
+                let height = raster.split(';').nth(3).unwrap();
+                height
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let area = Size::new(1, 1);
+            let GridProtocol::Sixel(grid) = ada(&sixel_picker()) else {
+                panic!("expected GridProtocol::Sixel");
+            };
+            let sequence = grid.to_sequence(crop(0, 0, 0, 0), area).unwrap();
+            assert_eq!(height(&sequence), 222);
+            let sequence = grid.to_sequence(crop(1, 1, 0, 0), area).unwrap();
+            assert_eq!(height(&sequence), 198);
         }
 
         #[test]
