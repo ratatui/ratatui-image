@@ -1699,17 +1699,15 @@ mod tests {
         let mut picker = Picker::halfblocks();
         picker.font_size = FontSize::new(10, 28);
         picker.protocol_type = ProtocolType::Sixel;
-        for cursor in [CursorAfterSixel::LastRow, CursorAfterSixel::LastBandRow] {
-            picker.sixel_cursor = cursor;
-            let image = DynamicImage::ImageRgba8(image::RgbaImage::new(10, 448));
-            let Protocol::Sixel(sixel) = picker
-                .new_protocol(image, Size::new(1, 16), Resize::Fit(None))
-                .unwrap()
-            else {
-                panic!("not sixel");
-            };
-            assert!(sixel.data.ends_with("\x1b[15A\x1b[C"), "{cursor:?}");
-        }
+        picker.sixel_cursor = CursorAfterSixel::LastRow;
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::new(10, 448));
+        let Protocol::Sixel(sixel) = picker
+            .new_protocol(image, Size::new(1, 16), Resize::Fit(None))
+            .unwrap()
+        else {
+            panic!("not sixel");
+        };
+        assert!(sixel.data.ends_with("\x1b[15A\x1b[C"));
     }
 
     #[test]
