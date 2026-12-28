@@ -207,6 +207,11 @@ pub struct SixelOptions {
     /// Anything but [`CursorAfterSixel::Unknown`] needs an image to be as big as its cells at the
     /// terminal's font size, to know how many rows the image covers.
     pub cursor: CursorAfterSixel,
+    /// Let images be drawn below their cells, see
+    /// [`crate::picker::Picker::set_sixel_overshoot`]. The default is not to.
+    ///
+    /// Only the [`crate::picker::Picker`] and the stateful protocols use this, to resize images.
+    pub overshoot: bool,
 }
 
 impl SixelOptions {
@@ -271,6 +276,11 @@ impl StatefulSixel {
             sixel: Sixel::default(),
             options,
         }
+    }
+
+    /// Whether images must not be higher than the whole bands of 6 pixels that fit in their cells.
+    pub(crate) fn whole_bands(&self) -> bool {
+        !self.options.overshoot
     }
 }
 

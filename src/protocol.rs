@@ -162,7 +162,10 @@ impl StatefulProtocol {
 
     /// Sixel images are drawn in whole bands of 6 pixels, which must stay in their cells.
     fn whole_bands(&self) -> bool {
-        matches!(self.protocol_type, StatefulProtocolType::Sixel(_))
+        match &self.protocol_type {
+            StatefulProtocolType::Sixel(sixel) => sixel.whole_bands(),
+            _ => false,
+        }
     }
 
     pub fn protocol_type(&self) -> &StatefulProtocolType {
