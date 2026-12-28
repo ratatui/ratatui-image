@@ -826,8 +826,8 @@ mod sixel_slice {
 
             let sliced = proto.borrow_dependent();
 
-            // ceil(225 / 6) = 38, full image, no matter what font-size
-            assert_eq!(38, sliced.bands(0, 0).len());
+            // 225 is cut to 222 for whole bands: 222 / 6 = 37, no matter what font-size
+            assert_eq!(37, sliced.bands(0, 0).len());
 
             // one row is 20px, 20/6 = 3 bands
             assert_eq!(3, sliced.bands(0, 11).len());
@@ -835,14 +835,14 @@ mod sixel_slice {
             // Skipping lines does not move the bottom edge down.
             // Rows 1..2 are pixels 20..40: bands ceil(20/6) = 4 up to floor(40/6) = 6.
             assert_eq!(sliced.bands(0, 0)[4..6], sliced.bands(1, 10)[..]);
-            // Rows 5..12 are pixels 100..240: bands ceil(100/6) = 17 to the end at 38.
+            // Rows 5..12 are pixels 100..240: bands ceil(100/6) = 17 to the end at 37.
             assert_eq!(sliced.bands(0, 0)[17..], sliced.bands(5, 0)[..]);
             // Nothing left between skip and drop.
             assert!(sliced.bands(6, 6).is_empty());
         }
 
         #[test]
-        fn test_partial_last_band_is_kept() {
+        fn test_partial_last_band_is_left_out() {
             let mut picker = Picker::halfblocks();
             picker.set_protocol_type(ProtocolType::Sixel);
             let image = image::DynamicImage::ImageRgb8(image::RgbImage::new(20, 40));
@@ -853,8 +853,8 @@ mod sixel_slice {
             };
             let sliced = proto.borrow_dependent();
 
-            // 2 rows of 20px: ceil(40 / 6) = 7 bands.
-            assert_eq!(7, sliced.bands(0, 0).len());
+            // 2 rows of 20px: 40 is cut to 36, which is 6 bands.
+            assert_eq!(6, sliced.bands(0, 0).len());
             // Skipping the first row still ends at the last band.
             assert_eq!(sliced.bands(0, 0)[4..], sliced.bands(1, 0)[..]);
             // A dropped row still rounds down to whole bands above it.

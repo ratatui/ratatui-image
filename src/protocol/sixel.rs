@@ -55,8 +55,8 @@ impl Sixel {
     }
 
     /// The image must be as big as its `size` in cells at the terminal's font size, as
-    /// [`crate::picker::Picker::new_protocol`] makes it. That is how big a cell is, which is
-    /// needed for [`SixelOptions::cursor`].
+    /// [`crate::picker::Picker::new_protocol`] makes it, less the pixels that [`fit_bands`] leaves
+    /// out. That is how big a cell is, which is needed for [`SixelOptions::cursor`].
     pub(crate) fn with_options(
         image: DynamicImage,
         size: Size,
@@ -66,11 +66,8 @@ impl Sixel {
         let mut data = encode(&image, size, options.is_tmux, clears_area)?;
         if size.width == 1 {
             let rows = u32::from(size.height.max(1));
-            debug_assert!(
-                options.cursor == CursorAfterSixel::Unknown || image.height() % rows == 0,
-                "the image is not as high as its cells"
-            );
-            let font_height = image.height() / rows;
+            // Rounded up, because the image may be up to 5 pixels less high than its cells.
+            let font_height = image.height().div_ceil(rows);
             data = options.restore_cursor(
                 &data,
                 image.height(),
@@ -210,27 +207,24 @@ pub struct SixelOptions {
     /// Anything but [`CursorAfterSixel::Unknown`] needs an image to be as big as its cells at the
     /// terminal's font size, to know how many rows the image covers.
     pub cursor: CursorAfterSixel,
-    /// Never draw below the cells of the image: leave out the pixels of the last band of 6 that
-    /// would not fit in them. The terminal then draws what the image is, and not up to 5 pixels
-    /// more, into a row that is not the image's.
-    ///
-    /// Zellij needs this: it counts the row of the extra pixels as part of the image, and erases it
-    /// when it draws the cells around the image, which leaves holes in what is drawn next to it,
-    /// and scrolls the screen when the image is at the bottom of it.
-    pub whole_bands: bool,
+}
+
+/// The image as a sixel image must be: as high as the bands of 6 pixels that fit in it.
+///
+/// A sixel image is drawn in bands of 6 pixels, and the terminal draws a whole last band, even if
+/// the image ends in the middle of it. That draws up to 5 pixels below the cells of the image,
+/// into a row that is not the image's. That can scroll the screen if the image is in its last
+/// row, and Zellij erases the cells of that row, which leaves holes in what is drawn next to the
+/// image.
+pub(crate) fn fit_bands(image: DynamicImage) -> DynamicImage {
+    if image.height() > 6 && image.height() % 6 != 0 {
+        image.crop_imm(0, 0, image.width(), image.height() / 6 * 6)
+    } else {
+        image
+    }
 }
 
 impl SixelOptions {
-    /// The image as it must be for [`SixelOptions::whole_bands`]: as high as the bands of 6 pixels
-    /// that fit in it. Any other image is returned as it is.
-    pub(crate) fn fit_bands(&self, image: DynamicImage) -> DynamicImage {
-        if self.whole_bands && image.height() > 6 && image.height() % 6 != 0 {
-            image.crop_imm(0, 0, image.width(), image.height() / 6 * 6)
-        } else {
-            image
-        }
-    }
-
     /// The `data` of a sixel image with what puts the cursor back at the first cell. The image is
     /// `pixel_height` pixels high, in cells of `font_height` pixels.
     ///
@@ -307,7 +301,7 @@ impl ProtocolTrait for StatefulSixel {
 
 impl StatefulProtocolTrait for StatefulSixel {
     fn resize_encode(&mut self, img: DynamicImage, size: Size) -> Result<()> {
-        let img = self.options.fit_bands(img);
+        let img = fit_bands(img);
         self.sixel = Sixel::with_options(img, size, self.options)?;
         Ok(())
     }
@@ -317,7 +311,7 @@ impl StatefulProtocolTrait for StatefulSixel {
 mod tests {
     use ratatui::layout::Size;
 
-    use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, wrap};
+    use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, fit_bands, wrap};
     use image::{DynamicImage, Rgba, RgbaImage};
 
     fn raster_height(sixel: &Sixel) -> u32 {
@@ -337,13 +331,14 @@ mod tests {
     fn test_fit_bands_leaves_out_the_partial_last_band() {
         let image =
             || DynamicImage::ImageRgba8(RgbaImage::from_pixel(10, 28, Rgba([9, 99, 199, 255])));
-        let whole = SixelOptions {
-            whole_bands: true,
-            ..SixelOptions::default()
-        };
-        assert_eq!(whole.fit_bands(image()).height(), 24);
-        assert_eq!(SixelOptions::default().fit_bands(image()).height(), 28);
-        let sixel = Sixel::with_options(whole.fit_bands(image()), Size::new(1, 1), whole).unwrap();
+        assert_eq!(fit_bands(image()).height(), 24);
+        let whole = DynamicImage::ImageRgba8(RgbaImage::new(10, 24));
+        assert_eq!(fit_bands(whole).height(), 24);
+        let small = DynamicImage::ImageRgba8(RgbaImage::new(10, 5));
+        assert_eq!(fit_bands(small).height(), 5);
+        let sixel =
+            Sixel::with_options(fit_bands(image()), Size::new(1, 1), SixelOptions::default())
+                .unwrap();
         assert_eq!(raster_height(&sixel), 24);
     }
 

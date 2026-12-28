@@ -747,19 +747,19 @@ mod sixel_grid {
                 (width, height)
             };
 
-            // Ada.png is 225 pixels tall, so the last row is only 5 pixels.
+            // Ada.png is 225 pixels tall, 222 as whole bands of 6, so the last row is only 2 pixels.
             let full = sliced.to_sequence(crop(0, 0, 0, 0), area).unwrap();
             let (width, height) = header(&full);
-            assert_eq!(height, 225);
+            assert_eq!(height, 222);
 
             let (w, h) = header(&sliced.to_sequence(crop(1, 1, 0, 0), area).unwrap());
-            assert_eq!((w, h), (width, 225 - 20 - 5));
+            assert_eq!((w, h), (width, 222 - 20 - 2));
 
             let (w, h) = header(&sliced.to_sequence(crop(0, 0, 2, 3), area).unwrap());
-            assert_eq!((w, h), (width - 50, 225));
+            assert_eq!((w, h), (width - 50, 222));
 
             let (w, h) = header(&sliced.to_sequence(crop(2, 0, 1, 1), area).unwrap());
-            assert_eq!((w, h), (width - 20, 225 - 40));
+            assert_eq!((w, h), (width - 20, 222 - 40));
 
             assert!(
                 sliced
