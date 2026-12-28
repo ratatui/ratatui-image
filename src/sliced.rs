@@ -340,7 +340,7 @@ mod sixel_slice {
 
             let data = self.to_sequence(skip_line_count, drop_line_count, area.width, area.height);
             if area.width == 1 {
-                let height = self.sliced_height(skip_line_count, drop_line_count);
+                let height = self.painted_height(skip_line_count, drop_line_count);
                 let symbol = self.options.restore_cursor(&data, height, self.font_height);
                 sixel::render(&symbol, area, buf);
             } else {
@@ -348,12 +348,14 @@ mod sixel_slice {
             }
         }
 
-        /// The height in pixels that is drawn after slicing, which is the one that is declared:
-        /// whole bands of 6 pixels.
-        fn sliced_height(&self, skip_line_count: usize, drop_line_count: usize) -> u32 {
-            u32::try_from(self.bands(skip_line_count, drop_line_count).len())
-                .unwrap_or(u32::MAX / 6)
-                * 6
+        /// The height in pixels where the drawing ends, which is declared in the raster
+        /// attributes. It is not a whole band if the sliced image has the last, partly filled band
+        /// of the image, like the height that the encoder declares for the whole image.
+        fn painted_height(&self, skip_line_count: usize, drop_line_count: usize) -> u32 {
+            let skip_bands = (skip_line_count * self.font_height as usize).div_ceil(6) as u32;
+            let bands = self.bands(skip_line_count, drop_line_count).len() as u32;
+            let image_height = u32::from(self.size.height) * u32::from(self.font_height);
+            ((skip_bands + bands) * 6).min(image_height) - skip_bands * 6
         }
 
         fn bands(&self, skip_line_count: usize, drop_line_count: usize) -> Vec<&str> {
@@ -404,17 +406,13 @@ mod sixel_slice {
             let sliced_bands = self.bands(skip_line_count, drop_line_count);
 
             if let Some(prefix) = self.decgra_prefix {
-                let pv = sliced_bands.len() * 6;
+                let pv = self.painted_height(skip_line_count, drop_line_count);
                 data.push_str(prefix);
                 data.push_str(&pv.to_string());
             }
             data.push_str(self.color_defs);
 
             data.push_str(&sliced_bands.join("-"));
-
-            if !sliced_bands.is_empty() {
-                data.push('-');
-            }
             data.push_str(escape);
             data.push('\\');
             data.push_str(end);
@@ -444,8 +442,12 @@ mod sixel_slice {
                 let header_end = find_sixel_header_end(data, dcs_introducer_size);
                 let (header, body) = data.split_at(header_end);
                 let (dcs_prefix, decgra_prefix, color_defs) = parse_decgra(header);
-                let mut bands: Vec<&str> = body.split('-').collect();
-                bands.pop();
+                // The bands end where the terminator begins, which has the only escape.
+                let bands_end = body.find('\u{1b}').unwrap_or(body.len());
+                let mut bands: Vec<&str> = body[..bands_end].split('-').collect();
+                if bands.last().is_some_and(|band| band.is_empty()) {
+                    bands.pop();
+                }
                 SlicedSixelData {
                     size,
                     font_height,
@@ -577,16 +579,18 @@ mod sixel_slice {
 
         #[test]
         fn test_sixel_slice_bands() {
-            // TODO: is there always a `-` before `<esc>\`?
-            let data = String::from("\x1b[6X\x1bPq\"1;1;8;16#0band1-band2-band3-\x1b\\");
-            let sixel = Sixel {
-                data,
-                size: Size::default(),
-            };
-            let sliced = SlicedSixel::from_sixel(sixel, 6, SixelOptions::default());
-            let sliced = sliced.borrow_dependent();
-            // band1 should be skipped, band2 should be present
-            assert_eq!(sliced.bands, vec!["#0band1", "band2", "band3"]);
+            // With and without a `-` before `<esc>\`.
+            for end in ["-", ""] {
+                let data = format!("\x1b[6X\x1bPq\"1;1;8;16#0band1-band2-band3{end}\x1b\\");
+                let sixel = Sixel {
+                    data,
+                    size: Size::default(),
+                };
+                let sliced = SlicedSixel::from_sixel(sixel, 6, SixelOptions::default());
+                let sliced = sliced.borrow_dependent();
+                // band1 should be skipped, band2 should be present
+                assert_eq!(sliced.bands, vec!["#0band1", "band2", "band3"]);
+            }
         }
 
         #[test]
@@ -611,7 +615,7 @@ mod sixel_slice {
                 let mut source = sliced_sixel.borrow_owner().data.as_str();
                 source = source.strip_suffix("\x1b\\").unwrap();
                 source = source.trim_end_matches('-');
-                let source = format!("{source}-\x1b\\");
+                let source = format!("{source}\x1b\\");
 
                 let sliced_sixel_data = sliced_sixel.borrow_dependent();
                 let sliced = sliced_sixel_data.to_sequence(0, 0, size.height, size.width);
