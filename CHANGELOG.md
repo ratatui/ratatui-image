@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [13.0.0-rc.5](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.4...v13.0.0-rc.5) - 2026-12-29
+
+### Fixed
+
+- *(sixel)* leave out the trailing graphics new line, which makes foot scroll
+- *(picker)* don't use kitty or iterm2 images inside zellij
+- *(iterm2)* put the cursor right after images, and sync it first under tmux
+- *(sliced)* keep the partly filled last sixel band
+
+### Other
+
+- *(screenshots)* use xterm cells that are not a multiple of 6 pixels high ([#300](https://github.com/ratatui/ratatui-image/pull/300))
+- generate the readme without cargo-make
+- *(screenshots)* add a sixel fill screenshot test, with images down to the last row
+- *(screenshots)* run every terminal's screenshot test inside zellij too
+- *(screenshots)* link the master screenshot under every diff image
+- *(screenshots)* run every terminal's screenshot test inside tmux too
+
 ## [13.0.0-rc.4](https://github.com/ratatui/ratatui-image/compare/v13.0.0-rc.3...v13.0.0-rc.4) - 2026-12-24
 
 ### Fixed
