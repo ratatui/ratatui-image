@@ -49,8 +49,8 @@ use ratatui_image::{
     Image, Resize,
     grid::{GridImage, GridProtocol},
     picker::{Capability, Picker, ProtocolType},
-    protocol::Protocol,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
+    telepixel::protocol::Protocol as ProtocolKind,
 };
 
 /// Where the images are drawn, as (column, row).
@@ -265,7 +265,7 @@ fn check(picker: &Picker, term: &str, report: &mut String) -> Result<bool, Box<d
         let image = image_of(picker, 1, cells);
         let protocol =
             picker.new_protocol(image.clone(), Size::new(1, cells), Resize::Fit(None))?;
-        let Protocol::Sixel(_) = protocol else {
+        let ProtocolKind::Sixel(_) = protocol.inner() else {
             writeln!(report, "SKIP term={term} check (the protocol is not sixel)")?;
             return Ok(failed);
         };

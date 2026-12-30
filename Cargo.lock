@@ -2067,25 +2067,18 @@ dependencies = [
 name = "ratatui-image"
 version = "13.0.0-rc.5"
 dependencies = [
- "base64-simd",
  "color-eyre",
  "criterion",
  "crossterm",
- "flate2",
  "futures",
- "icy_sixel_indexed",
  "image",
  "insta",
- "pkg-config",
  "rand 0.10.4",
  "ratatui",
- "rustix",
- "self_cell",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "telepixel",
  "tokio",
- "windows",
 ]
 
 [[package]]
@@ -2545,6 +2538,25 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "telepixel"
+version = "0.1.0"
+dependencies = [
+ "base64-simd",
+ "flate2",
+ "icy_sixel_indexed",
+ "image",
+ "pkg-config",
+ "rand 0.10.4",
+ "rustix",
+ "self_cell",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows",
+]
 
 [[package]]
 name = "terminfo"

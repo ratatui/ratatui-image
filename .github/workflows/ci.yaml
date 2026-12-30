@@ -30,7 +30,9 @@ jobs:
       - name: Install cargo-readme
         run: cargo install cargo-readme --locked
       - name: Make readme
-        run: cargo readme -o README.md
+        run: |
+          cargo readme -o README.md
+          (cd telepixel && cargo readme -o README.md)
       - name: Ensure no changes
         run: git diff --exit-code .
 

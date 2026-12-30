@@ -22,7 +22,10 @@
 **Unify terminal image rendering across Sixels, Kitty, and iTerm2 protocols.**
 
 [ratatui] is an immediate-mode TUI library.
-ratatui-image tackles 3 general problems when rendering images with an immediate-mode TUI:
+ratatui-image tackles 3 general problems when rendering images with an immediate-mode TUI.
+The work that does not depend on ratatui is done by the [telepixel] crate, which can also be
+used on its own, or with another TUI library. ratatui-image adapts it to ratatui: it renders
+into the [`ratatui::buffer::Buffer`], and provides the widgets.
 
 **Query the terminal for available graphics protocols and font-size**
 
@@ -225,10 +228,13 @@ tools in CI.
   [picker::Picker].
 * `tokio` whether to use tokio's `UnboundedSender` in `ThreadProtocol`.
 
+The chafa, `image-defaults`, `serde` and `tokio` features are the ones of [telepixel], which does
+the work.
 
-[ratatui]: https://github.com/ratatui-org/ratatui
 [sixel]: https://en.wikipedia.org/wiki/Sixel
 [`render_stateful_widget`]: https://docs.rs/ratatui/latest/ratatui/terminal/struct.Frame.html#method.render_stateful_widget
+[telepixel]: https://crates.io/crates/telepixel
+[ratatui]: https://github.com/ratatui-org/ratatui
 
 ### Compatibility matrix
 

@@ -10,15 +10,14 @@ use std::fmt::Write as _;
 
 use icy_sixel::{EncodeOptions, sixel_encode};
 use image::DynamicImage;
-use ratatui::{
-    buffer::{Buffer, CellDiffOption},
-    layout::{Position, Rect, Size},
-};
 
 use super::{ProtocolTrait, StatefulProtocolTrait, clear_area};
 use crate::picker::ClearArea;
 use crate::{
-    Result, errors::Errors, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH,
+    Rect, Result, Size,
+    errors::Errors,
+    picker::cap_parser::tmux_start_escape_end,
+    surface::{Cell, Surface},
 };
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -128,13 +127,13 @@ pub(crate) fn wrap(sixel_data: &str, size: Size, is_tmux: bool, clear: bool) -> 
 }
 
 impl ProtocolTrait for Sixel {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
         if self.size.width > area.width || self.size.height > area.height {
             return;
         }
         let render_area = Rect::new(area.x, area.y, self.size.width, self.size.height);
 
-        render(&self.data, render_area, buf)
+        render(&self.data, render_area, surface)
     }
 
     fn size(&self) -> Size {
@@ -143,32 +142,30 @@ impl ProtocolTrait for Sixel {
 }
 
 /// Render the sixel `data` into the first cell of `area`, and skip the others.
-pub(crate) fn render(data: &str, area: Rect, buf: &mut Buffer) {
-    buf.cell_mut(Into::<Position>::into(area))
-        .map(|cell| cell.set_symbol(data).set_diff_option(UNIT_WIDTH));
+pub(crate) fn render(data: &str, area: Rect, surface: &mut dyn Surface) {
+    surface.set_cell(area.x, area.y, Cell::Sequence { data, fg: None });
+    skip_all_but_first(area, surface);
+}
 
-    let mut skip_first = false;
-
-    // Skip entire area
+/// Skip the entire area, except the first cell, which is what draws the image.
+pub(crate) fn skip_all_but_first(area: Rect, surface: &mut dyn Surface) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            if !skip_first {
-                skip_first = true;
+            if x == area.left() && y == area.top() {
                 continue;
             }
-            buf.cell_mut((x, y))
-                .map(|cell| cell.set_diff_option(CellDiffOption::Skip));
+            surface.set_cell(x, y, Cell::Skip);
         }
     }
 }
 
 /// Where a terminal leaves the cursor after drawing a sixel image.
 ///
-/// This is only needed for images that are one column wide: ratatui's backends skip moving the
-/// cursor to a cell that directly follows the previous one, assuming that the cursor already is
-/// there. After a sixel the terminal has left it somewhere else, and where is up to the terminal.
-/// For a wider image the next cell is not the one right of the first, so ratatui moves the cursor
-/// itself.
+/// This is only needed for images that are one column wide: a host that writes cells to the
+/// terminal (like ratatui's backends) skips moving the cursor to a cell that directly follows the
+/// previous one, assuming that the cursor already is there. After a sixel the terminal has left it
+/// somewhere else, and where is up to the terminal. For a wider image the next cell is not the one
+/// right of the first, so the host moves the cursor itself.
 ///
 /// Part of [`SixelOptions`]. The [`crate::picker::Picker`] knows from the terminal's XTVERSION.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,8 +269,8 @@ impl StatefulSixel {
 }
 
 impl ProtocolTrait for StatefulSixel {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.sixel.render(area, buf)
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
+        self.sixel.render(area, surface)
     }
 
     fn size(&self) -> Size {
@@ -291,7 +288,7 @@ impl StatefulProtocolTrait for StatefulSixel {
 #[cfg(test)]
 mod tests {
 
-    use ratatui::layout::Size;
+    use crate::Size;
 
     use super::{CursorAfterSixel, Sixel, SixelOptions, erases_area, wrap};
 
@@ -347,7 +344,7 @@ mod tests {
         );
     }
 
-    /// ratatui moves the cursor itself after a wider image, so it is left alone.
+    /// The host moves the cursor itself after a wider image, so it is left alone.
     #[test]
     fn test_sixel_of_one_column_has_the_cursor_sequences_and_a_wider_one_does_not() {
         let image = |width| {

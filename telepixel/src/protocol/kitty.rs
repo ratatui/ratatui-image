@@ -19,12 +19,9 @@ use rustix::{
 };
 
 use crate::errors::Errors;
-use crate::protocol::UNIT_WIDTH;
-use crate::{Result, picker::cap_parser::tmux_start_escape_end};
-use image::{DynamicImage, RgbaImage};
-use ratatui::layout::Size;
-use ratatui::style::Color;
-use ratatui::{buffer::Buffer, layout::Rect};
+use crate::surface::{Cell, Surface};
+use crate::{Rect, Result, Size, picker::cap_parser::tmux_start_escape_end};
+use image::{DynamicImage, Rgb, RgbaImage};
 
 use super::{ProtocolTrait, StatefulProtocolTrait};
 
@@ -51,12 +48,23 @@ pub struct KittyOptions {
 /// The character kitty reserves for image placeholders.
 const PLACEHOLDER: char = '\u{10EEEE}';
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 struct KittyProtoState {
     transmitted: Arc<AtomicBool>,
     transmit_str: Option<String>,
-    id: (u32, Color, u16), // Full ID, ID as fg color, ID extra part for diacritic
+    id: (u32, Rgb<u8>, u16), // Full ID, ID as fg color, ID extra part for diacritic
     options: KittyOptions,
+}
+
+impl Default for KittyProtoState {
+    fn default() -> Self {
+        Self {
+            transmitted: Arc::default(),
+            transmit_str: None,
+            id: (0, Rgb([0, 0, 0]), 0),
+            options: KittyOptions::default(),
+        }
+    }
 }
 
 impl KittyProtoState {
@@ -87,7 +95,7 @@ impl KittyProtoState {
     fn placeholder(id: u32, options: KittyOptions) -> KittyProtoState {
         let [id_extra, id_r, id_g, id_b] = id.to_be_bytes();
         KittyProtoState {
-            id: (id, Color::Rgb(id_r, id_g, id_b), u16::from(id_extra)),
+            id: (id, Rgb([id_r, id_g, id_b]), u16::from(id_extra)),
             options,
             ..Default::default()
         }
@@ -167,23 +175,21 @@ impl Kitty {
     ///
     /// # Writing it to the terminal
     ///
-    /// Either write it directly through the ratatui backend, between two `draw` calls, or, if
-    /// that is not reachable from where the image is dropped, put it into a cell of the next
-    /// frame.
+    /// The sequence is a plain `String`, so the host does not have to keep the image alive until
+    /// it can be written. Take the sequence when the image is discarded, and write it later:
+    /// directly to the terminal, for example on exit, or put into a cell of the next frame, with
+    /// [`Cell::Sequence`], if the host only has its cells at hand
+    /// where it notices that the image is gone.
     ///
-    /// ## Directly, for example on exit
-    ///
-    /// The sequence is a plain `String`, so the app does not have to keep the image alive until
-    /// it can be written. Take the sequence when the image is discarded, and write it later.
+    /// Such a cell must not be overwritten later in the same frame, and not be
+    /// [skipped][`Cell::Skip`], which is never written. It also must keep the
+    /// display width of one column that a sequence cell has, instead of the width of the text.
     ///
     /// ```no_run
-    /// # use std::io::Write;
-    /// # use ratatui::{Terminal, backend::Backend};
-    /// # use ratatui_image::protocol::Protocol;
-    /// # fn example<B: Backend + Write>(
-    /// #     terminal: &mut Terminal<B>,
-    /// #     protocol: Protocol,
-    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::io::Write;
+    /// use telepixel::protocol::Protocol;
+    ///
+    /// # fn example(mut terminal: impl Write, protocol: Protocol) -> std::io::Result<()> {
     /// let mut pending_deletes: Vec<String> = Vec::new();
     ///
     /// // The image is not needed anymore, for example the user closed the preview, and re-opening
@@ -195,63 +201,29 @@ impl Kitty {
     ///
     /// // ... later, for example when the app exits ...
     /// for seq in pending_deletes {
-    ///     terminal.backend_mut().write_all(seq.as_bytes())?;
+    ///     terminal.write_all(seq.as_bytes())?;
     /// }
-    /// Write::flush(terminal.backend_mut())?;
-    /// # Ok(())
+    /// terminal.flush()
     /// # }
     /// ```
     ///
-    /// ## Into the next frame
-    ///
-    /// When the code that notices that an image is gone only has a [`Buffer`] (for example in a
-    /// [`ThreadProtocol`](crate::thread::ThreadProtocol) setup), the sequence can be put into the
-    /// symbol of one cell. Ratatui writes the cell when it differs from the previous frame, which
-    /// it does as the symbol contains the sequence. The cell must keep its display width, else
-    /// ratatui would count the sequence's characters as part of it, which is what
-    /// [`ForcedWidth`](ratatui::buffer::CellDiffOption::ForcedWidth) is for. Pick a cell that is
-    /// not overwritten later in the same frame, and that is not
-    /// [`Skip`](ratatui::buffer::CellDiffOption::Skip), as ratatui never writes those.
-    ///
-    /// ```
-    /// # use std::num::NonZeroU16;
-    /// # use ratatui::buffer::{Buffer, CellDiffOption, CellWidth};
-    /// # use ratatui_image::protocol::Protocol;
-    /// # fn example(buf: &mut Buffer, protocol: Protocol) {
-    /// if let Protocol::Kitty(kitty) = &protocol {
-    ///     if let Some(seq) = kitty.delete_sequence() {
-    ///         // Pick any cell, for example the first one.
-    ///         if let Some(cell) = buf.cell_mut(buf.area.as_position()) {
-    ///             // Append the deletion sequence, and force the width the cell had before
-    ///             // (an existing `ForcedWidth` is kept, otherwise it is the symbol's width).
-    ///             let width = NonZeroU16::new(cell.cell_width()).unwrap_or(NonZeroU16::MIN);
-    ///             cell.set_symbol(&format!("{}{seq}", cell.symbol()))
-    ///                 .set_diff_option(CellDiffOption::ForcedWidth(width));
-    ///         }
-    ///     }
-    /// }
-    /// # }
-    /// ```
-    ///
-    /// ## Advanced: custom widget
-    ///
-    /// These two ways can be extended, as shown in the `kitty_delete` example:
+    /// ## Advanced: guard type
     ///
     /// - A guard type around the image, whose `Drop` takes
     ///   [`delete_sequence`](Self::delete_sequence) and queues it, so that deleting does not
     ///   depend on every code path remembering to do it.
     /// - Writing the queued sequences from one place: either the main loop, directly to the
-    ///   backend, or a custom widget rendered every frame, that puts them into a cell it owns,
-    ///   instead of a cell picked from the buffer by whatever code happens to drop the image.
+    ///   terminal, or a custom widget rendered every frame, that puts them into a cell it owns,
+    ///   instead of a cell picked from the frame by whatever code happens to drop the image.
     pub fn delete_sequence(&self) -> Option<String> {
         self.proto_state.delete_sequence()
     }
 
-    /// Only for SlicedImage
+    /// Only for the sliced and grid protocols.
     pub(crate) fn render_with_skip(
         &self,
         area: Rect,
-        buf: &mut Buffer,
+        surface: &mut dyn Surface,
         skip_line_count: usize,
         skip_col_count: usize,
     ) {
@@ -261,7 +233,7 @@ impl Kitty {
         render(
             area,
             self.size,
-            buf,
+            surface,
             &self.proto_state.id,
             seq,
             skip_line_count,
@@ -271,11 +243,11 @@ impl Kitty {
 }
 
 impl ProtocolTrait for Kitty {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
         // Transmit only once, track at this point via the AtomicBool in proto_state.
         let seq = self.proto_state.make_transmit();
 
-        render(area, self.size, buf, &self.proto_state.id, seq, 0, 0);
+        render(area, self.size, surface, &self.proto_state.id, seq, 0, 0);
     }
 
     fn size(&self) -> Size {
@@ -311,11 +283,11 @@ impl StatefulKitty {
 }
 
 impl ProtocolTrait for StatefulKitty {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        // Transmit only once. This is why self is mut.
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
+        // Transmit only once.
         let seq = self.proto_state.make_transmit();
 
-        render(area, self.size, buf, &self.proto_state.id, seq, 0, 0);
+        render(area, self.size, surface, &self.proto_state.id, seq, 0, 0);
     }
 
     fn size(&self) -> Size {
@@ -334,8 +306,8 @@ impl StatefulProtocolTrait for StatefulKitty {
 fn render(
     area: Rect,
     size: Size,
-    buf: &mut Buffer,
-    (_, fg, id_extra): &(u32, Color, u16),
+    surface: &mut dyn Surface,
+    (_, fg, id_extra): &(u32, Rgb<u8>, u16),
     mut seq: Option<&str>,
     skip_line_count: usize,
     skip_col_count: usize,
@@ -352,10 +324,6 @@ fn render(
     for y in 0..height {
         let row = y + skip_line_count as u16;
         for x in 0..width {
-            let Some(cell) = buf.cell_mut((area.left() + x, area.top() + y)) else {
-                continue;
-            };
-
             symbol.clear();
             // Only transmit once. In `ProtocolTrait::render()` an `AtomicBool`
             // is marked.
@@ -372,9 +340,14 @@ fn render(
                 symbol.push(diacritic(*id_extra));
             }
 
-            cell.set_symbol(&symbol)
-                .set_fg(*fg)
-                .set_diff_option(UNIT_WIDTH);
+            surface.set_cell(
+                area.left() + x,
+                area.top() + y,
+                Cell::Sequence {
+                    data: &symbol,
+                    fg: Some(*fg),
+                },
+            );
         }
     }
 }
@@ -499,8 +472,7 @@ pub(crate) fn shm_write(name: &str, bytes: &[u8]) -> Result<()> {
 /// slash (`PSHMNAMLEN`), and anything longer is refused with `ENAMETOOLONG`.
 /// Measured on macos 15.
 ///
-/// We cannot re-use the image ID, since all we really do is return some ratatui
-/// buffers, and it is quite probable that the terminal is still reading the SMO
+/// We cannot re-use the image ID, since all we really do is hand out some cells, and it is quite probable that the terminal is still reading the SMO
 /// while we would write a resized (or otherwise updated) image to the same file.
 ///
 /// Generates a 16 byte (128 bit) random number, encodes as base64, which fits well
@@ -951,21 +923,29 @@ fn diacritic(y: u16) -> char {
 #[cfg(test)]
 mod tests {
     use super::{DIACRITICS, KittyOptions, PLACEHOLDER, diacritic, render, transmit_base64};
+    use crate::surface::CellGrid;
+    use crate::{Rect, Size};
+    use image::Rgb;
     use image::{DynamicImage, RgbaImage};
-    use ratatui::buffer::Buffer;
-    use ratatui::layout::{Rect, Size};
-    use ratatui::style::Color;
 
     /// The id state tuple as the protocol builds it: full id, low three bytes
     /// as the foreground colour, high byte as the third diacritic.
-    fn id_state(id: u32) -> (u32, Color, u16) {
+    fn id_state(id: u32) -> (u32, Rgb<u8>, u16) {
         let [id_extra, id_r, id_g, id_b] = id.to_be_bytes();
-        (id, Color::Rgb(id_r, id_g, id_b), u16::from(id_extra))
+        (id, Rgb([id_r, id_g, id_b]), u16::from(id_extra))
+    }
+
+    /// What is written into a cell.
+    fn symbol(grid: &CellGrid, x: u16, y: u16) -> String {
+        grid.get(x, y)
+            .unwrap_or_else(|| panic!("no cell {x},{y}"))
+            .symbol()
     }
 
     /// The diacritics on one placeholder cell, after the placeholder itself.
-    fn marks(buf: &Buffer, x: u16, y: u16) -> Vec<char> {
-        let mut chars = buf[(x, y)].symbol().chars();
+    fn marks(buf: &CellGrid, x: u16, y: u16) -> Vec<char> {
+        let symbol = symbol(buf, x, y);
+        let mut chars = symbol.chars();
         assert_eq!(
             chars.next(),
             Some(PLACEHOLDER),
@@ -1024,7 +1004,7 @@ mod tests {
     #[test]
     fn only_the_first_cell_of_a_row_states_a_position() {
         let area = Rect::new(0, 0, 4, 3);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(
             area,
             Size::new(4, 3),
@@ -1054,7 +1034,7 @@ mod tests {
     #[test]
     fn skipped_columns_offset_the_stated_column() {
         let area = Rect::new(0, 0, 2, 1);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(
             area,
             Size::new(5, 2),
@@ -1077,7 +1057,7 @@ mod tests {
     #[test]
     fn the_id_rides_in_the_foreground_colour() {
         let area = Rect::new(0, 0, 2, 1);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(
             area,
             Size::new(2, 1),
@@ -1089,7 +1069,7 @@ mod tests {
         );
 
         for x in 0..2 {
-            assert_eq!(buf[(x, 0)].style().fg, Some(Color::Rgb(0xAA, 0xBB, 0xCC)));
+            assert_eq!(buf.get(x, 0).unwrap().fg(), Some(Rgb([0xAA, 0xBB, 0xCC])));
         }
     }
 
@@ -1098,7 +1078,7 @@ mod tests {
     #[test]
     fn the_transmission_is_emitted_once() {
         let area = Rect::new(0, 0, 3, 2);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(
             area,
             Size::new(3, 2),
@@ -1110,12 +1090,12 @@ mod tests {
         );
 
         assert!(
-            buf[(0, 0)].symbol().starts_with("<TRANSMIT>"),
+            symbol(&buf, 0, 0).starts_with("<TRANSMIT>"),
             "the first cell carries the transmission"
         );
         for (x, y) in [(1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
             assert!(
-                !buf[(x, y)].symbol().contains("<TRANSMIT>"),
+                !symbol(&buf, x, y).contains("<TRANSMIT>"),
                 "cell {x},{y} repeated the transmission"
             );
         }
@@ -1127,7 +1107,7 @@ mod tests {
     fn positions_past_the_diacritic_table_are_left_undrawn() {
         let over = DIACRITICS.len() as u16 + 4;
         let area = Rect::new(0, 0, over, over);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(
             area,
             Size::new(over, over),
@@ -1139,16 +1119,16 @@ mod tests {
         );
 
         let last = DIACRITICS.len() as u16 - 1;
-        assert_eq!(buf[(last, 0)].symbol().chars().next(), Some(PLACEHOLDER));
+        assert_eq!(symbol(&buf, last, 0).chars().next(), Some(PLACEHOLDER));
         assert_ne!(
-            buf[(last + 1, 0)].symbol().chars().next(),
+            symbol(&buf, last + 1, 0).chars().next(),
             Some(PLACEHOLDER),
             "a column with no diacritic must not be drawn"
         );
 
-        assert_eq!(buf[(0, last)].symbol().chars().next(), Some(PLACEHOLDER));
+        assert_eq!(symbol(&buf, 0, last).chars().next(), Some(PLACEHOLDER));
         assert_ne!(
-            buf[(0, last + 1)].symbol().chars().next(),
+            symbol(&buf, 0, last + 1).chars().next(),
             Some(PLACEHOLDER),
             "a row with no diacritic must not be drawn"
         );
@@ -1159,24 +1139,24 @@ mod tests {
     #[test]
     fn skip_line_count_offsets_the_row_diacritic() {
         let area = Rect::new(0, 0, 1, 2);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         render(area, Size::new(1, 2), &mut buf, &id_state(1), None, 5, 0);
 
         assert_eq!(marks(&buf, 0, 0)[0], diacritic(5));
         assert_eq!(marks(&buf, 0, 1)[0], diacritic(6));
     }
 
-    fn rendered_stateful(kitty: &super::StatefulKitty) -> Buffer {
+    fn rendered_stateful(kitty: &super::StatefulKitty) -> CellGrid {
         use super::ProtocolTrait;
         let area = Rect::new(0, 0, kitty.size.width, kitty.size.height);
-        let mut buf = Buffer::empty(area);
+        let mut buf = CellGrid::new(area);
         kitty.render(area, &mut buf);
         buf
     }
 
     /// Read the actual APC headers, including those wrapped for tmux.
-    fn command_headers(buf: &Buffer) -> Vec<String> {
-        let seq = buf[(0, 0)].symbol().replace("\x1b\x1b", "\x1b");
+    fn command_headers(buf: &CellGrid) -> Vec<String> {
+        let seq = symbol(buf, 0, 0).replace("\x1b\x1b", "\x1b");
         seq.split("\x1b_G")
             .skip(1)
             .map(|cmd| cmd.split_once(';').unwrap().0.to_owned())
@@ -1192,11 +1172,11 @@ mod tests {
             .unwrap()
     }
 
-    fn placeholder_id(buf: &Buffer) -> u32 {
-        let Color::Rgb(r, g, b) = buf[(0, 0)].fg else {
+    fn placeholder_id(buf: &CellGrid) -> u32 {
+        let Some(Rgb([r, g, b])) = buf.get(0, 0).unwrap().fg() else {
             panic!("Kitty placeholders must carry the image ID as their foreground");
         };
-        let extra = buf[(0, 0)].symbol().chars().last().unwrap();
+        let extra = symbol(buf, 0, 0).chars().last().unwrap();
         let extra = DIACRITICS.iter().position(|&mark| mark == extra).unwrap() as u8;
         u32::from_be_bytes([extra, r, g, b])
     }
@@ -1287,11 +1267,11 @@ mod tests {
     #[test]
     fn picker_setter_reaches_the_stateful_protocol() {
         use super::StatefulProtocolTrait;
+        use crate::FontSize;
         use crate::picker::{Picker, ProtocolType};
         use crate::protocol::StatefulProtocolType;
         for alternate in [false, true] {
-            let mut picker = Picker::halfblocks();
-            picker.set_protocol_type(ProtocolType::Kitty);
+            let mut picker = Picker::new(FontSize::new(10, 20), ProtocolType::Kitty);
             picker.set_kitty_alternate_ids(alternate);
             let StatefulProtocolType::Kitty(mut kitty) =
                 picker.new_resize_protocol(canvas()).protocol_type_owned()

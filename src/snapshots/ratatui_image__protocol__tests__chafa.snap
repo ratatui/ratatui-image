@@ -1,5 +1,5 @@
 ---
-source: src/protocol/halfblocks.rs
+source: src/protocol.rs
 expression: terminal.backend()
 ---
 "                                                                                "

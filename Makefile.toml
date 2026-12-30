@@ -26,21 +26,24 @@ for features in \
   "--features thread-example"
 do
   echo "clippy: ${features:-default}"
-  cargo clippy $features --all-targets -- --deny warnings
+  cargo clippy --workspace $features --all-targets -- --deny warnings
 done
 '''
 
 [tasks.check]
 command = "cargo"
-args = ["check", "--all-features"]
+args = ["check", "--workspace", "--all-features"]
 
 [tasks.test]
 command = "cargo"
-args = ["test", "--features", "crossterm"]
+args = ["test", "--workspace", "--features", "crossterm"]
 
 [tasks.readme]
-command = "cargo"
-args = ["readme", "-o", "README.md"]
+script = '''
+set -e
+cargo readme -o README.md
+(cd telepixel && cargo readme -o README.md)
+'''
 
 [tasks.build]
 command = "cargo"

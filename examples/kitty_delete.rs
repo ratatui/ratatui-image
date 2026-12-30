@@ -28,7 +28,10 @@ use ratatui::{
     style::{Modifier, Style},
     widgets::{Block, Paragraph, Widget},
 };
-use ratatui_image::{Image, Resize, picker::Picker, protocol::Protocol};
+use ratatui_image::{
+    Image, Resize, picker::Picker, protocol::Protocol,
+    telepixel::protocol::Protocol as ProtocolKind,
+};
 
 const SWITCH_EVERY: Duration = Duration::from_secs(2);
 const PICTURES: [&str; 2] = ["./assets/Ada.png", "./assets/Jenkins.png"];
@@ -51,7 +54,7 @@ impl ImageGuard {
 impl Drop for ImageGuard {
     fn drop(&mut self) {
         // Only kitty images need deleting. For other protocols this does nothing.
-        if let Protocol::Kitty(kitty) = &self.protocol {
+        if let ProtocolKind::Kitty(kitty) = self.protocol.inner() {
             if let Some(seq) = kitty.delete_sequence() {
                 // The receiver is gone only when the app is shutting down.
                 let _ = self.deletions.send(seq);

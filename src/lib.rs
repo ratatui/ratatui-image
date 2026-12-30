@@ -3,7 +3,10 @@
 //! **Unify terminal image rendering across Sixels, Kitty, and iTerm2 protocols.**
 //!
 //! [ratatui] is an immediate-mode TUI library.
-//! ratatui-image tackles 3 general problems when rendering images with an immediate-mode TUI:
+//! ratatui-image tackles 3 general problems when rendering images with an immediate-mode TUI.
+//! The work that does not depend on ratatui is done by the [telepixel] crate, which can also be
+//! used on its own, or with another TUI library. ratatui-image adapts it to ratatui: it renders
+//! into the [`ratatui::buffer::Buffer`], and provides the widgets.
 //!
 //! **Query the terminal for available graphics protocols and font-size**
 //!
@@ -206,54 +209,39 @@
 //!   [picker::Picker].
 //! * `tokio` whether to use tokio's `UnboundedSender` in `ThreadProtocol`.
 //!
+//! The chafa, `image-defaults`, `serde` and `tokio` features are the ones of [telepixel], which does
+//! the work.
 //!
-//! [ratatui]: https://github.com/ratatui-org/ratatui
+
 //! [sixel]: https://en.wikipedia.org/wiki/Sixel
 //! [`render_stateful_widget`]: https://docs.rs/ratatui/latest/ratatui/terminal/struct.Frame.html#method.render_stateful_widget
-use std::{
-    cmp::{max, min},
-    marker::PhantomData,
-};
+//! [telepixel]: https://crates.io/crates/telepixel
+//! [ratatui]: https://github.com/ratatui-org/ratatui
 
-use image::{DynamicImage, Rgba};
-use protocol::Protocol;
+use std::marker::PhantomData;
+
 use ratatui::{
     buffer::Buffer,
     layout::{Rect, Size},
     widgets::{StatefulWidget, Widget},
 };
-#[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
 
-pub mod errors;
+mod convert;
 pub mod grid;
 pub mod picker;
 pub mod protocol;
 pub mod sliced;
+mod surface;
 pub mod thread;
-pub use image::imageops::FilterType;
+
+pub use surface::BufferSurface;
+pub use telepixel;
+pub use telepixel::errors;
+pub use telepixel::{CropOptions, FilterType, FontSize, Resize};
+
+use protocol::Protocol;
 
 type Result<T> = std::result::Result<T, errors::Errors>;
-
-/// The terminal's font size in `(width, height)`
-#[derive(Copy, Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(Deserialize, Serialize))]
-pub struct FontSize {
-    pub width: u16,
-    pub height: u16,
-}
-
-impl FontSize {
-    pub const fn new(width: u16, height: u16) -> Self {
-        Self { width, height }
-    }
-}
-
-impl From<(u16, u16)> for FontSize {
-    fn from((width, height): (u16, u16)) -> Self {
-        Self::new(width, height)
-    }
-}
 
 /// Fixed size image widget that uses [Protocol].
 ///
@@ -332,7 +320,9 @@ impl Widget for Image<'_> {
             return;
         }
 
-        self.image.render(area, buf);
+        self.image
+            .inner()
+            .render(convert::rect(area), &mut BufferSurface::new(buf));
     }
 }
 
@@ -430,375 +420,109 @@ where
     }
 }
 
-#[derive(Debug, Clone)]
-/// Resize accounting for terminal [`FontSize`].
-///
-/// Resizes images with [`FontSize`] grid boundaries.
-pub enum Resize {
-    /// Fit to a [`Size`].
-    ///
-    /// If the image width or height is smaller than the target size, the image will be resized
-    /// maintaining proportions.
-    ///
-    /// The [FilterType] (re-exported from the [image] crate) defaults to [FilterType::Nearest].
-    Fit(Option<FilterType>),
-    /// Crop to size.
-    ///
-    /// If the width or height is smaller than the area, the image will be cropped.
-    /// The behaviour is the same as using [`Image`] widget with the overhead of resizing,
-    /// but some terminals might misbehave when overdrawing characters over graphics.
-    /// For example, the sixel branch of Alacritty never draws text over a cell that is currently
-    /// being rendered by some sixel sequence, not necessarily originating from the same cell.
-    ///
-    /// The [CropOptions] defaults to clipping the bottom and the right sides.
-    Crop(Option<CropOptions>),
-    /// Scale the image
-    ///
-    /// Same as `Resize::Fit` except it resizes the image even if the image is smaller than the render area
-    Scale(Option<FilterType>),
-}
-
-impl Default for Resize {
-    fn default() -> Self {
-        Self::Fit(None)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Specifies which sides to be clipped when cropping an image.
-pub struct CropOptions {
-    /// If `true`, the top side should be clipped.
-    pub clip_top: bool,
-    /// If `true`, the left side should be clipped.
-    pub clip_left: bool,
-}
-
-const DEFAULT_BACKGROUND: Rgba<u8> = Rgba([0, 0, 0, 0]);
-
-impl Resize {
-    /// Resize [`image::DynamicImage`] to fit into the [`Size`] or smaller.
-    ///
-    /// The image is composited onto `background_color` if it is padded to the size of the cells,
-    /// and also if it is transparent. If the color is opaque, the result has no alpha channel.
-    pub fn resize(
-        &self,
-        image: &DynamicImage,
-        font_size: FontSize,
-        size: Size,
-        background_color: Option<Rgba<u8>>,
-    ) -> DynamicImage {
-        let width = u32::from(size.width) * u32::from(font_size.width);
-        let height = u32::from(size.height) * u32::from(font_size.height);
-
-        // Resize/Crop/etc., fitting a multiple of font-size, but not necessarily the `size`.
-        let mut image = self.resize_pixels(image, width, height);
-
-        if image.width() != width || image.height() != height {
-            image = protocol::overlay_on_color(
-                &image,
-                width,
-                height,
-                background_color.unwrap_or(DEFAULT_BACKGROUND),
-            );
-        } else {
-            // No padding, but the image itself may be transparent.
-            image = protocol::composite_background(image, background_color);
-        }
-        image
-    }
-
-    /// Calculate the [`Size`] for the [`DynamicImage`] for `available` size after resizing.
-    pub fn size_for(&self, image: &DynamicImage, font_size: FontSize, available: Size) -> Size {
-        let (width, height) = self.needs_resize_pixels(
-            image,
-            (available.width as u32) * (font_size.width as u32),
-            (available.height as u32) * (font_size.height as u32),
-        );
-        Self::round_pixel_size_to_cells(width, height, font_size)
-    }
-
-    /// Calculate the "natural" [`Size`] needed to render the [`DynamicImage`] at the [`FontSize`],
-    /// without any resizing.
-    pub fn natural_size(image: &DynamicImage, font_size: FontSize) -> Size {
-        Self::round_pixel_size_to_cells(image.width(), image.height(), font_size)
-    }
-
-    /// Check if [`image::DynamicImage`]'s "desired" fits into `target` and is different than `current`.
-    ///
-    /// The returned `Size` is the area the image needs to be resized to, depending on the resize
-    /// type, or `None` if the image matches `target` perfectly at the [`FontSize`].
-    pub(crate) fn needs_resize(
-        &self,
-        image: &DynamicImage,
-        desired: Option<Size>,
-        font_size: FontSize,
-        current: Option<Size>,
-        target: Size,
-        force: bool,
-    ) -> Option<Size> {
-        let desired = desired.unwrap_or_else(|| Self::natural_size(image, font_size));
-
-        // Check if resize is needed at all.
-        if !force
-            && !matches!(self, &Resize::Scale(_))
-            && desired.width <= target.width
-            && desired.height <= target.height
-            && (current.is_none() || current == Some(desired))
-        {
-            let width = u32::from(desired.width) * u32::from(font_size.width);
-            let height = u32::from(desired.height) * u32::from(font_size.height);
-            if image.width() == width || image.height() == height {
-                return None;
-            }
-        }
-
-        let rect = self.size_for(image, font_size, target);
-        debug_assert!(
-            rect.width <= target.width,
-            "needs_resize exceeds area width"
-        );
-        debug_assert!(
-            rect.height <= target.height,
-            "needs_resize exceeds area height"
-        );
-        if force || Some(rect) != current {
-            return Some(rect);
-        }
-        None
-    }
-
-    fn resize_pixels(&self, image: &DynamicImage, width: u32, height: u32) -> DynamicImage {
-        const DEFAULT_FILTER_TYPE: FilterType = FilterType::Nearest;
-        const DEFAULT_CROP_OPTIONS: CropOptions = CropOptions {
-            clip_top: false,
-            clip_left: false,
-        };
-        match self {
-            Self::Fit(filter_type) | Self::Scale(filter_type) => {
-                image.resize(width, height, filter_type.unwrap_or(DEFAULT_FILTER_TYPE))
-            }
-            Self::Crop(options) => {
-                let options = options.as_ref().unwrap_or(&DEFAULT_CROP_OPTIONS);
-                let y = if options.clip_top {
-                    image.height().saturating_sub(height)
-                } else {
-                    0
-                };
-                let x = if options.clip_left {
-                    image.width().saturating_sub(width)
-                } else {
-                    0
-                };
-                image.crop_imm(x, y, width, height)
-            }
-        }
-    }
-
-    fn needs_resize_pixels(&self, image: &DynamicImage, width: u32, height: u32) -> (u32, u32) {
-        match self {
-            Self::Fit(_) => fit_area_proportionally(
-                image.width(),
-                image.height(),
-                min(width, image.width()),
-                min(height, image.height()),
-            ),
-
-            Self::Crop(_) => (min(image.width(), width), min(image.height(), height)),
-            Self::Scale(_) => fit_area_proportionally(image.width(), image.height(), width, height),
-        }
-    }
-
-    /// Round an image pixel size to the nearest matching cell size, given a font size.
-    fn round_pixel_size_to_cells(img_width: u32, img_height: u32, font_size: FontSize) -> Size {
-        let width = (img_width as f32 / font_size.width as f32).ceil() as u16;
-        let height = (img_height as f32 / font_size.height as f32).ceil() as u16;
-        Size::new(width, height)
-    }
-}
-
-/// Ripped from https://github.com/image-rs/image/blob/master/src/math/utils.rs#L12
-/// Calculates the width and height an image should be resized to.
-/// This preserves aspect ratio, and based on the `fill` parameter
-/// will either fill the dimensions to fit inside the smaller constraint
-/// (will overflow the specified bounds on one axis to preserve
-/// aspect ratio), or will shrink so that both dimensions are
-/// completely contained within the given `width` and `height`,
-/// with empty space on one axis.
-fn fit_area_proportionally(width: u32, height: u32, nwidth: u32, nheight: u32) -> (u32, u32) {
-    let wratio = nwidth as f64 / width as f64;
-    let hratio = nheight as f64 / height as f64;
-
-    let ratio = f64::min(wratio, hratio);
-
-    let nw = max((width as f64 * ratio).round() as u64, 1);
-    let nh = max((height as f64 * ratio).round() as u64, 1);
-
-    if nw > u64::from(u16::MAX) {
-        let ratio = u16::MAX as f64 / width as f64;
-        (u32::MAX, max((height as f64 * ratio).round() as u32, 1))
-    } else if nh > u64::from(u16::MAX) {
-        let ratio = u16::MAX as f64 / height as f64;
-        (max((width as f64 * ratio).round() as u32, 1), u32::MAX)
-    } else {
-        (nw as u32, nh as u32)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use image::{ImageBuffer, Rgba};
+    use ratatui::{
+        buffer::{Buffer, CellDiffOption},
+        layout::Rect,
+        widgets::{StatefulWidget, Widget},
+    };
+    use telepixel::picker::ProtocolType;
 
-    use super::*;
+    use super::{FontSize, Image, Resize, StatefulImage, picker::Picker};
 
-    const FONT_SIZE: FontSize = FontSize::new(10, 10);
-
-    fn s(w: u16, h: u16) -> DynamicImage {
-        let image: DynamicImage =
-            ImageBuffer::from_pixel(w as _, h as _, Rgba::<u8>([255, 0, 0, 255])).into();
-        image
+    fn picker(protocol_type: ProtocolType) -> Picker {
+        Picker::new(FontSize::new(10, 20), protocol_type)
     }
 
-    fn r(w: u16, h: u16) -> Size {
-        Size::new(w, h)
+    fn image() -> image::DynamicImage {
+        image::DynamicImage::new_rgb8(40, 40)
+    }
+
+    /// Sixel is drawn through the first cell, and the others are not written, and the
+    /// widget only draws if the image fits, unless clipping is allowed and the protocol can.
+    #[test]
+    fn image_renders_a_sixel_into_the_first_cell_and_skips_the_rest() {
+        let proto = picker(ProtocolType::Sixel)
+            .new_protocol(image(), (4, 2).into(), Resize::Fit(None))
+            .unwrap();
+        let size = proto.size();
+        let area = Rect::new(2, 1, size.width, size.height);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+        Image::new(&proto).render(area, &mut buf);
+
+        assert!(buf[(2u16, 1u16)].symbol().starts_with("\x1bP"));
+        assert!(matches!(
+            buf[(2u16, 1u16)].diff_option,
+            CellDiffOption::ForcedWidth(width) if width.get() == 1
+        ));
+        for y in 1..1 + size.height {
+            for x in 2..2 + size.width {
+                if (x, y) != (2, 1) {
+                    assert_eq!(buf[(x, y)].diff_option, CellDiffOption::Skip, "{x},{y}");
+                }
+            }
+        }
+        // Outside of the image nothing is touched.
+        assert_eq!(buf[(1u16, 1u16)], Buffer::empty(buf.area)[(1u16, 1u16)]);
     }
 
     #[test]
-    fn needs_resize_fit() {
-        let resize = Resize::Fit(None);
+    fn image_does_not_render_if_it_does_not_fit_unless_clipping() {
+        let proto = picker(ProtocolType::Kitty)
+            .new_protocol(image(), (4, 2).into(), Resize::Fit(None))
+            .unwrap();
+        let small = Rect::new(0, 0, 4, 1);
+        let empty = Buffer::empty(small);
 
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(10, 10),
-            false,
-        );
-        assert_eq!(None, to);
+        let mut buf = empty.clone();
+        Image::new(&proto).render(small, &mut buf);
+        assert_eq!(buf, empty);
 
-        let to = resize.needs_resize(
-            &s(101, 101),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(10, 10),
-            false,
-        );
-        assert_eq!(None, to);
+        Image::new(&proto)
+            .allow_clipping(true)
+            .render(small, &mut buf);
+        assert_ne!(buf, empty);
+        assert_eq!(proto.needs_placeholder(small), None);
 
-        let to = resize.needs_resize(
-            &s(80, 100),
-            None,
-            FONT_SIZE,
-            Some(r(8, 10)),
-            r(10, 10),
-            false,
-        );
-        assert_eq!(None, to);
-
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(99, 99)),
-            r(8, 10),
-            false,
-        );
-        assert_eq!(Some(r(8, 8)), to);
-
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(99, 99)),
-            r(10, 8),
-            false,
-        );
-        assert_eq!(Some(r(8, 8)), to);
-
-        let to = resize.needs_resize(
-            &s(100, 50),
-            None,
-            FONT_SIZE,
-            Some(r(99, 99)),
-            r(4, 4),
-            false,
-        );
-        assert_eq!(Some(r(4, 2)), to);
-
-        let to = resize.needs_resize(
-            &s(50, 100),
-            None,
-            FONT_SIZE,
-            Some(r(99, 99)),
-            r(4, 4),
-            false,
-        );
-        assert_eq!(Some(r(2, 4)), to);
-
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(8, 8)),
-            r(11, 11),
-            false,
-        );
-        assert_eq!(Some(r(10, 10)), to);
-
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(11, 11),
-            false,
-        );
-        assert_eq!(None, to);
+        let sixel = picker(ProtocolType::Sixel)
+            .new_protocol(image(), (4, 2).into(), Resize::Fit(None))
+            .unwrap();
+        assert_eq!(sixel.needs_placeholder(small), Some(small));
     }
 
     #[test]
-    fn needs_resize_crop() {
-        let resize = Resize::Crop(None);
+    fn stateful_image_resizes_to_the_area_and_renders() {
+        let mut state = picker(ProtocolType::Halfblocks).new_resize_protocol(image());
+        let area = Rect::new(0, 0, 6, 3);
+        let mut buf = Buffer::empty(area);
+        StatefulImage::default().render(area, &mut buf, &mut state);
+        assert_ne!(buf, Buffer::empty(area));
+        assert!(state.last_encoding_result().is_some_and(|r| r.is_ok()));
+    }
 
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(10, 10),
-            false,
-        );
-        assert_eq!(None, to);
+    /// With `tokio`, the channel is tokio's, and the example shows that.
+    #[cfg(not(feature = "tokio"))]
+    #[test]
+    fn thread_protocol_renders_after_the_worker_responded() {
+        use super::thread::ThreadProtocol;
 
-        let to = resize.needs_resize(
-            &s(80, 100),
-            None,
-            FONT_SIZE,
-            Some(r(8, 10)),
-            r(10, 10),
-            false,
+        let (tx_worker, rx_worker) = std::sync::mpsc::channel();
+        let mut state = ThreadProtocol::new(
+            tx_worker,
+            Some(picker(ProtocolType::Halfblocks).new_resize_protocol(image())),
         );
-        assert_eq!(None, to);
+        let area = Rect::new(0, 0, 6, 3);
 
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(8, 10),
-            false,
-        );
-        assert_eq!(Some(r(8, 10)), to);
+        // The first render asks the worker to resize, and draws nothing.
+        let mut buf = Buffer::empty(area);
+        StatefulImage::default().render(area, &mut buf, &mut state);
+        assert_eq!(buf, Buffer::empty(area));
 
-        let to = resize.needs_resize(
-            &s(100, 100),
-            None,
-            FONT_SIZE,
-            Some(r(10, 10)),
-            r(10, 8),
-            false,
-        );
-        assert_eq!(Some(r(10, 8)), to);
+        let request: super::thread::ResizeRequest = rx_worker.try_recv().unwrap();
+        assert!(state.update_resized_protocol(request.resize_encode().unwrap()));
+
+        StatefulImage::default().render(area, &mut buf, &mut state);
+        assert_ne!(buf, Buffer::empty(area));
     }
 }

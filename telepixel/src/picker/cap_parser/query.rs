@@ -48,7 +48,7 @@ pub struct QueryStdioOptions {
     /// the color replaces with an opaque fill.
     ///
     /// ```no_run
-    /// use ratatui_image::picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions};
+    /// use telepixel::picker::{Capability, Picker, ProtocolType, cap_parser::QueryStdioOptions};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let (mut picker, capabilities) = Picker::from_query_stdio_with_options(QueryStdioOptions {
@@ -128,7 +128,7 @@ pub struct QueryStdioOptions {
     /// Not supported on windows.
     ///
     /// ```rust
-    /// # use ratatui_image::picker::cap_parser::QueryStdioOptions;
+    /// # use telepixel::picker::cap_parser::QueryStdioOptions;
     /// let options = QueryStdioOptions {
     ///     #[cfg(not(windows))]
     ///     stdio: QueryStdioOptions::stdio_dev_tty().ok(),

@@ -171,13 +171,13 @@
       mkClippy = name: { args, extraArgs }:
         craneLib.cargoClippy (commonArgs // {
           inherit cargoArtifacts;
-          cargoClippyExtraArgs = "${args} --all-targets -- --deny warnings";
+          cargoClippyExtraArgs = "--workspace ${args} --all-targets -- --deny warnings";
         } // extraArgs);
 
       mkNextest = name: { args, extraArgs }:
         craneLib.cargoNextest (commonArgs // {
           inherit cargoArtifacts;
-          cargoExtraArgs = args;
+          cargoExtraArgs = "--workspace ${args}";
           partitions = 1;
           partitionType = "count";
         } // extraArgs);
@@ -185,7 +185,7 @@
       mkDoc = name: { args, extraArgs }:
         craneLib.cargoDoc (commonArgs // {
           inherit cargoArtifacts;
-          cargoExtraArgs = args;
+          cargoExtraArgs = "--workspace ${args}";
         } // extraArgs);
 
       matrixChecks = lib.foldl' (acc: name: acc // {

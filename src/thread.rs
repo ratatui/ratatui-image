@@ -4,49 +4,17 @@
 //! At least one worker thread for resize+encode is required, the example shows how to combine
 //! the needs-resize-polling with other terminal events into one event loop.
 
-#[cfg(not(feature = "tokio"))]
-use std::sync::mpsc::Sender;
-#[cfg(feature = "tokio")]
-use tokio::sync::mpsc::UnboundedSender as Sender;
-
 use image::Rgba;
 use ratatui::{
     layout::Size,
     prelude::{Buffer, Rect},
 };
+pub use telepixel::thread::{ResizeRequest, ResizeResponse, Sender};
 
 use crate::{
-    Resize, ResizeEncodeRender,
-    errors::Errors,
+    BufferSurface, Resize, ResizeEncodeRender, convert,
     protocol::{StatefulProtocol, StatefulProtocolType},
 };
-
-/// The only usage of this struct is to call `perform()` on it and pass the completed resize to `ThreadProtocols` `update_protocol()`
-pub struct ResizeRequest {
-    protocol: StatefulProtocol,
-    resize: Resize,
-    size: Size,
-    id: u64,
-}
-
-impl ResizeRequest {
-    pub fn resize_encode(mut self) -> Result<ResizeResponse, Errors> {
-        self.protocol.resize_encode(&self.resize, self.size);
-        self.protocol
-            .last_encoding_result()
-            .expect("The resize has just been performed")?;
-        Ok(ResizeResponse {
-            protocol: self.protocol,
-            id: self.id,
-        })
-    }
-}
-
-/// The only usage of this struct is to pass it to `ThreadProtocols` `update_resize_protocol()`
-pub struct ResizeResponse {
-    protocol: StatefulProtocol,
-    id: u64,
-}
 
 /// The state for a threaded [`crate::StatefulImage`].
 ///
@@ -89,87 +57,69 @@ pub struct ResizeResponse {
 /// # }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct ThreadProtocol {
-    inner: Option<StatefulProtocol>,
-    tx: Sender<ResizeRequest>,
-    id: u64,
-}
+pub struct ThreadProtocol(telepixel::thread::ThreadProtocol);
 
 impl ThreadProtocol {
     pub fn new(tx: Sender<ResizeRequest>, inner: Option<StatefulProtocol>) -> ThreadProtocol {
-        Self { inner, tx, id: 0 }
+        Self(telepixel::thread::ThreadProtocol::new(
+            tx,
+            inner.map(StatefulProtocol::into_inner),
+        ))
+    }
+
+    /// The [`telepixel::thread::ThreadProtocol`] that this wraps.
+    pub fn inner(&self) -> &telepixel::thread::ThreadProtocol {
+        &self.0
     }
 
     pub fn replace_protocol(&mut self, proto: StatefulProtocol) {
-        self.inner = Some(proto);
-        self.increment_id();
+        self.0.replace_protocol(proto.into_inner());
     }
 
     pub fn protocol_type(&self) -> Option<&StatefulProtocolType> {
-        self.inner.as_ref().map(|inner| inner.protocol_type())
+        self.0.protocol_type()
     }
 
     pub fn protocol_type_owned(self) -> Option<StatefulProtocolType> {
-        self.inner.map(|inner| inner.protocol_type_owned())
+        self.0.protocol_type_owned()
     }
 
-    // Get the background color that fills in when resizing.
+    /// Get the background color that fills in when resizing.
     pub fn background_color(&self) -> Option<Rgba<u8>> {
-        self.inner
-            .as_ref()
-            .and_then(|inner| inner.background_color())
+        self.0.background_color()
     }
 
     /// This function should be used when an image should be updated but the updated image is not yet available
     pub fn empty_protocol(&mut self) {
-        self.inner = None;
-        self.increment_id();
+        self.0.empty_protocol();
     }
 
     pub fn update_resized_protocol(&mut self, completed: ResizeResponse) -> bool {
-        let equal = self.id == completed.id;
-        if equal {
-            self.inner = Some(completed.protocol)
-        }
-        equal
+        self.0.update_resized_protocol(completed)
     }
 
     pub fn size_for(&self, resize: Resize, size: Size) -> Option<Size> {
-        self.inner
-            .as_ref()
-            .map(|protocol| protocol.size_for(resize, size))
-    }
-
-    fn increment_id(&mut self) {
-        self.id = self.id.wrapping_add(1);
+        self.0
+            .size_for(resize, convert::size(size))
+            .map(convert::from_size)
     }
 }
 
 impl ResizeEncodeRender for ThreadProtocol {
     fn needs_resize(&self, resize: &Resize, size: Size) -> Option<Size> {
-        self.inner
-            .as_ref()
-            .and_then(|protocol| protocol.needs_resize(resize, size))
+        self.0
+            .needs_resize(resize, convert::size(size))
+            .map(convert::from_size)
     }
 
     /// Senda a `ResizeRequest` through the channel if there already isn't a pending `ResizeRequest`
     fn resize_encode(&mut self, resize: &Resize, size: Size) {
-        let _ = self.inner.take().map(|protocol| {
-            self.increment_id();
-            _ = self.tx.send(ResizeRequest {
-                protocol,
-                resize: resize.clone(),
-                size,
-                id: self.id,
-            });
-        });
+        self.0.resize_encode(resize, convert::size(size));
     }
 
     /// Render the currently resized and encoded data to the buffer, if there isn't a pending `ResizeRequest`
     fn render(&mut self, area: Rect, buf: &mut Buffer) {
-        let _ = self
-            .inner
-            .as_mut()
-            .map(|protocol| protocol.render(area, buf));
+        self.0
+            .render(convert::rect(area), &mut BufferSurface::new(buf));
     }
 }

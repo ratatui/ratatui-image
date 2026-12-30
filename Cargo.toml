@@ -12,44 +12,26 @@ license = "MIT"
 exclude = ["assets/*"]
 rust-version = "1.86.0"
 
+[workspace]
+members = ["telepixel"]
+
 [features]
 default = ["image-defaults", "crossterm", "chafa-dyn"]
 crossterm = ["ratatui/crossterm"]
-image-defaults = ["image/default"]
+image-defaults = ["image/default", "telepixel/image-defaults"]
 termion = ["ratatui/termion"]
 termwiz = ["ratatui/termwiz"]
-serde = ["dep:serde"]
-tokio = ["dep:tokio"]
+serde = ["dep:serde", "telepixel/serde"]
+tokio = ["telepixel/tokio"]
 thread-example = []
-chafa-dyn = ["dep:pkg-config"]
-chafa-static = ["dep:pkg-config"]
+chafa-dyn = ["telepixel/chafa-dyn"]
+chafa-static = ["telepixel/chafa-static"]
 
 [dependencies]
+telepixel = { version = "0.1.0", path = "telepixel", default-features = false }
 image = { version = "^0.25.6", default-features = false, features = ["png"] }
-self_cell = "1.2.2"
-icy_sixel = { package = "icy_sixel_indexed", version = "0.7.2" }
 serde = { version = "^1.0", optional = true, features = ["derive"] }
-base64-simd = { version = "0.8" }
-# Kitty graphics transmission compression (`o=z`), which the protocol
-# defines as RFC 1950 zlib. Already in the tree via image/png, so this
-# compiles nothing new.
-flate2 = { version = "^1.0" }
-rand = { version = "0.10.4" }
 ratatui = { version = "^0.30.1", default-features = false, features = [] }
-thiserror = { version = "2.0.21" }
-tokio = { version = "1.45.1", default-features = false, optional = true, features = ["sync"]}
-
-[target.'cfg(not(windows))'.dependencies]
-rustix = { version = "1.1.6", features = ["stdio", "termios", "fs", "event", "shm", "mm"] }
-
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.58.0", default-features = false, features = [
-  "std",
-  "Win32_System_Console",
-  "Win32_Storage_FileSystem",
-  "Win32_Security",
-  "Win32_System_Threading",
-] }
 
 [[bin]]
 name = "ratatui-image"
@@ -94,20 +76,15 @@ required-features = ["crossterm"]
 name = "sixel_cursor_probe"
 required-features = ["crossterm"]
 
-[build-dependencies]
-pkg-config = { version = "0.3", optional = true }
-
 [dev-dependencies]
 color-eyre = "0.6.5"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.31"
 tokio = { version = "1.45.1", features = ["macros", "rt", "rt-multi-thread"] }
 insta = "1.44.3"
+rand = "0.10.4"
 criterion = "0.5.1"
 serde_json = "1.0"
-
-[target.'cfg(not(windows))'.dev-dependencies]
-rustix = { version = "1.1.6", features = ["pty"] }
 
 [[bench]]
 name = "protocols"

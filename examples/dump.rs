@@ -7,7 +7,7 @@ use ratatui::style::Color;
 use ratatui::widgets::Widget;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
-use ratatui_image::protocol::Protocol;
+use ratatui_image::telepixel::protocol::Protocol;
 use ratatui_image::{Image, Resize};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut stdout = io::stdout().lock();
 
-    match &proto {
+    match proto.inner() {
         Protocol::Sixel(_) => {
             // Sixel written near the bottom causes the terminal to scroll once per line.
             // Pre-scroll by reserving the space first, then move cursor back.

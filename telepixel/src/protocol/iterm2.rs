@@ -2,15 +2,15 @@
 //!
 //! Delivers the full raw png image on every render.
 use image::DynamicImage;
-use ratatui::{
-    buffer::{Buffer, CellDiffOption},
-    layout::{Rect, Size},
-};
 use std::{cmp::min, fmt::Write, io::Cursor};
 
-use crate::{Result, picker::cap_parser::tmux_start_escape_end, protocol::UNIT_WIDTH};
+use crate::{
+    Rect, Result, Size,
+    picker::cap_parser::tmux_start_escape_end,
+    surface::{Cell, Surface},
+};
 
-use super::{ProtocolTrait, StatefulProtocolTrait, clear_area};
+use super::{ProtocolTrait, StatefulProtocolTrait, clear_area, sixel::skip_all_but_first};
 use crate::picker::ClearArea;
 
 /// The iTerm2 image data of an image, to be rendered into a single cell.
@@ -18,8 +18,8 @@ use crate::picker::ClearArea;
 /// The data begins with sequences that erase the cells behind the image if it has an alpha channel,
 /// see [`crate::picker::ClearArea`].
 ///
-/// It also puts the cursor one cell to the right of the first cell, where ratatui expects it
-/// (images are sent with `doNotMoveCursor`), so it ends with `ESC [ C`. Under tmux it begins with
+/// It also puts the cursor one cell to the right of the first cell, where a host that writes cells
+/// expects it (images are sent with `doNotMoveCursor`), so it ends with `ESC [ C`. Under tmux it begins with
 /// an erase of the first cell, which makes tmux draw the cells before the image and move the
 /// terminal's cursor there first. Append the data to the output only with
 /// [`ClearArea::Never`], which has neither.
@@ -93,8 +93,9 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear_mode: ClearArea) 
     seq.push('\x07');
     seq.push_str(end);
     if !moves_cursor {
-        // The cursor stays at the first cell with `doNotMoveCursor`, but ratatui's backends skip
-        // moving it to the cell that directly follows, assuming that it is there already. That
+        // The cursor stays at the first cell with `doNotMoveCursor`, but hosts like ratatui's
+        // backends skip moving it to the cell that directly follows, assuming that it is there
+        // already. That
         // cell is not skipped if the image is one column wide (or cropped to be). Relative to the
         // cursor, so it also works in a buffer that is not the screen. Under tmux this is outside
         // of the passthrough: tmux moves its own cursor, and the terminal's when it needs to.
@@ -104,8 +105,8 @@ fn encode(img: &DynamicImage, size: Size, is_tmux: bool, clear_mode: ClearArea) 
 }
 
 impl ProtocolTrait for Iterm2 {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        render(self.size, &self.data, area, buf, false)
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
+        render(self.size, &self.data, area, surface, false)
     }
 
     fn size(&self) -> Size {
@@ -113,10 +114,10 @@ impl ProtocolTrait for Iterm2 {
     }
 }
 
-fn render(size: Size, data: &str, area: Rect, buf: &mut Buffer, overdraw: bool) {
+fn render(size: Size, data: &str, area: Rect, surface: &mut dyn Surface, overdraw: bool) {
     let render_area = match render_area(size, area, overdraw) {
         None => {
-            // If we render out of area, then the buffer will attempt to write regular text (or
+            // If we render out of area, then the host will attempt to write regular text (or
             // possibly other sixels) over the image.
             //
             // Note that [StatefulProtocol] forces to ignore this early return, since it will
@@ -126,21 +127,12 @@ fn render(size: Size, data: &str, area: Rect, buf: &mut Buffer, overdraw: bool) 
         Some(r) => r,
     };
 
-    if let Some(cell) = buf.cell_mut(render_area) {
-        cell.set_symbol(data).set_diff_option(UNIT_WIDTH);
-    }
-
-    // Skip entire area (except first cell)
-    for y in render_area.top()..render_area.bottom() {
-        for x in render_area.left()..render_area.right() {
-            if x == render_area.left() && y == render_area.top() {
-                continue;
-            }
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_diff_option(CellDiffOption::Skip);
-            }
-        }
-    }
+    surface.set_cell(
+        render_area.x,
+        render_area.y,
+        Cell::Sequence { data, fg: None },
+    );
+    skip_all_but_first(render_area, surface);
 }
 
 fn render_area(size: Size, area: Rect, overdraw: bool) -> Option<Rect> {
@@ -187,8 +179,8 @@ impl StatefulIterm2 {
 }
 
 impl ProtocolTrait for StatefulIterm2 {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.iterm2.render(area, buf)
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
+        self.iterm2.render(area, surface)
     }
 
     fn size(&self) -> Size {
@@ -207,7 +199,8 @@ impl StatefulProtocolTrait for StatefulIterm2 {
 #[cfg(test)]
 mod tests {
     use image::{DynamicImage, Rgb, RgbImage};
-    use ratatui::layout::Size;
+
+    use crate::Size;
 
     use super::{ClearArea, Iterm2};
 
@@ -218,7 +211,7 @@ mod tests {
             .data
     }
 
-    /// The image does not move the cursor, but ratatui expects it one cell to the right.
+    /// The image does not move the cursor, but the host expects it one cell to the right.
     #[test]
     fn test_moves_the_cursor_right_after_the_image() {
         let data = data(false, ClearArea::Alpha);

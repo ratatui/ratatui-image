@@ -7,15 +7,13 @@
 //! - `chafa-static`: statically linked at compile time (requires static libchafa.a)
 //! - `chafa-dyn`: dynamically linked at compile time via pkg-config
 
-use image::DynamicImage;
-use ratatui::{
-    buffer::{Buffer, Cell},
-    layout::{Rect, Size},
-    style::Color,
-};
+use image::{DynamicImage, Rgb};
 
 use super::{ProtocolTrait, StatefulProtocolTrait};
-use crate::Result;
+use crate::{
+    Rect, Result, Size,
+    surface::{Cell, Surface},
+};
 
 #[cfg(any(feature = "chafa-dyn", feature = "chafa-static",))]
 mod chafa;
@@ -31,16 +29,18 @@ pub struct Halfblocks {
 
 #[derive(Clone, Debug)]
 pub struct HalfBlock {
-    pub upper: Color,
-    pub lower: Color,
+    pub upper: Rgb<u8>,
+    pub lower: Rgb<u8>,
     pub char: char,
 }
 
 impl HalfBlock {
-    fn set_cell(&self, cell: &mut Cell) {
-        cell.set_fg(self.upper)
-            .set_bg(self.lower)
-            .set_char(self.char);
+    fn cell(&self) -> Cell<'static> {
+        Cell::Text {
+            symbol: self.char,
+            fg: self.upper,
+            bg: self.lower,
+        }
     }
 }
 
@@ -57,14 +57,14 @@ impl Halfblocks {
         Ok(Self { data, size })
     }
 
-    /// Specialized render for [`crate::sliced::SlicedImage`].
+    /// Specialized render for [`crate::sliced::SlicedProtocol`].
     ///
     /// Renders the rows and columns that remain after skipping/dropping the given counts of rows
     /// at the top/bottom and columns at the left/right.
     pub(crate) fn render_with_skip(
         &self,
         area: Rect,
-        buf: &mut Buffer,
+        surface: &mut dyn Surface,
         skip_line_count: usize,
         drop_line_count: usize,
         skip_col_count: usize,
@@ -83,14 +83,12 @@ impl Halfblocks {
                 if col >= area.width as usize || row >= area.height as usize {
                     continue;
                 }
-                if let Some(cell) = buf.cell_mut((area.x + col as u16, area.y + row as u16)) {
-                    hb.set_cell(cell);
-                }
+                surface.set_cell(area.x + col as u16, area.y + row as u16, hb.cell());
             }
         }
     }
 
-    fn render_halfblocks(&self, hbs: &[HalfBlock], area: Rect, buf: &mut Buffer) {
+    fn render_halfblocks(&self, hbs: &[HalfBlock], area: Rect, surface: &mut dyn Surface) {
         for (i, hb) in hbs.iter().enumerate() {
             // `i` indexes the cell buffer and can exceed u16; narrowing it
             // before the divide aliases every cell past 65535 back to the top
@@ -101,9 +99,7 @@ impl Halfblocks {
                 continue;
             }
 
-            if let Some(cell) = buf.cell_mut((area.x + x, area.y + y)) {
-                hb.set_cell(cell);
-            }
+            surface.set_cell(area.x + x, area.y + y, hb.cell());
         }
     }
 }
@@ -121,8 +117,8 @@ fn encode(img: &DynamicImage, size: Size) -> Vec<HalfBlock> {
 }
 
 impl ProtocolTrait for Halfblocks {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        self.render_halfblocks(&self.data, area, buf);
+    fn render(&self, area: Rect, surface: &mut dyn Surface) {
+        self.render_halfblocks(&self.data, area, surface);
     }
     fn size(&self) -> Size {
         self.size
@@ -139,13 +135,13 @@ impl StatefulProtocolTrait for Halfblocks {
 
 #[cfg(test)]
 mod tests {
-    use image::{Rgb, RgbImage};
-    use insta::assert_snapshot;
-    use ratatui::{Terminal, backend::TestBackend, layout::Size};
+    use image::Rgb;
 
+    use super::{HalfBlock, Halfblocks};
     use crate::{
-        Image,
-        protocol::{Protocol, halfblocks::Halfblocks},
+        Rect, Size,
+        protocol::ProtocolTrait,
+        surface::{CellGrid, GridCell},
     };
 
     /// Every cell of a grid larger than `u16::MAX` must be drawn where it
@@ -166,10 +162,6 @@ mod tests {
     /// makes it true for both.
     #[test]
     fn renders_every_cell_of_a_grid_larger_than_u16_max() {
-        use ratatui::{buffer::Buffer, layout::Rect, style::Color};
-
-        use crate::protocol::{ProtocolTrait, halfblocks::HalfBlock};
-
         let size = Size::new(458, 144);
         let cells = usize::from(size.width) * usize::from(size.height);
         assert!(
@@ -180,11 +172,7 @@ mod tests {
         // Distinct colours for the first and last rows, so a cell drawn from the
         // wrong index is unmistakable: under the narrowing bug the last row's
         // half-blocks land back at the top and the bottom is never written.
-        let (first, last, middle) = (
-            Color::Rgb(255, 0, 0),
-            Color::Rgb(0, 0, 255),
-            Color::Rgb(0, 255, 0),
-        );
+        let (first, last, middle) = (Rgb([255, 0, 0]), Rgb([0, 0, 255]), Rgb([0, 255, 0]));
         let data: Vec<HalfBlock> = (0..cells)
             .map(|i| {
                 let row = i / usize::from(size.width);
@@ -205,56 +193,25 @@ mod tests {
 
         let hbs = Halfblocks { data, size };
         let area = Rect::new(0, 0, size.width, size.height);
-        let mut buf = Buffer::empty(area);
-        hbs.render(area, &mut buf);
+        let mut grid = CellGrid::new(area);
+        hbs.render(area, &mut grid);
 
-        let top = buf.cell((10, 0)).expect("a cell on the first row").fg;
-        let bottom = buf
-            .cell((10, size.height - 1))
-            .expect("a cell on the last row")
-            .fg;
+        let top = grid.get(10, 0).expect("a cell on the first row").fg();
+        let bottom = grid
+            .get(10, size.height - 1)
+            .expect("a cell on the last row");
 
-        assert_ne!(bottom, Color::Reset, "the last row is drawn at all");
+        assert_ne!(bottom, &GridCell::Empty, "the last row is drawn at all");
         assert_eq!(
-            top, first,
+            top,
+            Some(first),
             "the first row is drawn from the first row's data"
         );
         assert_eq!(
-            bottom,
-            last,
+            bottom.fg(),
+            Some(last),
             "and the last row from the last -- its cells are indexed past {}",
             u16::MAX
         );
-    }
-
-    #[test]
-    fn render_image() {
-        let mut img = RgbImage::new(2, 2);
-        img.put_pixel(0, 0, Rgb([255, 0, 0])); // red
-        img.put_pixel(1, 0, Rgb([0, 255, 0])); // green
-        img.put_pixel(0, 1, Rgb([0, 0, 255])); // blue
-        img.put_pixel(1, 1, Rgb([255, 255, 0])); // yellow
-
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
-        terminal
-            .draw(|frame| {
-                let image = image::ImageReader::open("./assets/NixOS.png")
-                    .unwrap()
-                    .decode()
-                    .unwrap();
-                let area = Size::new(40, 20);
-                let hbs = Halfblocks::new(image, area).unwrap();
-                frame.render_widget(Image::new(&Protocol::Halfblocks(hbs)), frame.area());
-            })
-            .unwrap();
-
-        #[cfg(any(feature = "chafa-static", feature = "chafa-dyn",))]
-        {
-            assert_snapshot!("chafa", terminal.backend());
-        }
-        #[cfg(not(any(feature = "chafa-static", feature = "chafa-dyn",)))]
-        assert_snapshot!("halfblocks", terminal.backend());
-        #[cfg(any(feature = "chafa-static", feature = "chafa-dyn",))]
-        assert_snapshot!("chafa", terminal.backend());
     }
 }
